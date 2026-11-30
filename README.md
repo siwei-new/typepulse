@@ -1,6 +1,12 @@
 # TypePulse
 
+<img src="assets/icon.png" width="96" align="left" hspace="16" vspace="4">
+
 **按住说话，松手出字。** 一个常驻 macOS 的语音输入工具：你说人话，它给你能直接发出去的书面中文。
+
+装好后它就是一个带图标的普通 App，开机自启，按右 Command 就能用。
+
+<br clear="left">
 
 ![TypePulse 演示](docs/demo.gif)
 
@@ -106,6 +112,16 @@ TypePulse 的定位是：**你说人话，它给你能直接发出去的书面�
 
 ## 安装（macOS）
 
+三种装法，挑一种：
+
+| 装法 | 适合谁 | 怎么做 |
+| --- | --- | --- |
+| **双击装（推荐）** | 不想碰命令行 | 下载仓库后双击 `安装 TypePulse.command`，一路点完 |
+| **让 AI 装** | 有 Claude Code / Cursor 之类的助手 | 把 [AGENT_PROMPT.md](AGENT_PROMPT.md) 里那段话整段复制给它 |
+| **手动装** | 想搞清楚每一步在干什么 | 往下看 |
+
+填 Key 也有向导：双击 `设置 API Key.command`，两个输入框粘进去就行，不用打开任何文件。
+
 ### 1. 拿代码
 
 ```bash
@@ -175,19 +191,21 @@ cd ~/.voiceinput && ./venv/bin/python voice_input.py
 
 如果第 3 步变红，看那行红字写的是什么：`没听清，再说一次` 是识别失败，`没听到声音，检查麦克风` 是麦克风权限没给。
 
-### 8. 设成开机自启（强烈建议）
+### 8. 打包成 App 并设成开机自启（强烈建议）
 
 不设的话，电脑一重启工具就没了，每次都得手动开一次。
 
-双击 `安装开机自启.command`，它会写好 launchd 配置并打开授权面板，你需要手动点几下（系统规定，脚本代替不了）：
+双击 `安装 TypePulse.command`，它会自动完成：装依赖 → 打包成 `~/Applications/TypePulse.app` → 登记开机自启 → 打开授权面板。
 
-1. 「辅助功能」列表里点左下角 ＋，把 `~/.voiceinput/venv/bin/python` 拖进去，开关打开
-2. 左侧切到「输入监控」，把同一个 python 再拖进去，开关打开
+你只需要手动点两下（系统规定，脚本代替不了）：
+
+1. 「辅助功能」列表里点左下角 ＋，把 **TypePulse** 拖进去，开关打开
+2. 左侧切到「输入监控」，把同一个 TypePulse 再拖进去，开关打开
 3. 「麦克风」不用手动加 —— 第一次说话时系统会自己弹窗
 
-做完回终端按回车，脚本会重启一次服务并告诉你成没成。
+做完回终端按回车，脚本会重启一次服务并告诉成没成。
 
-**为什么授权对象是 python 而不是 TypePulse**：macOS 的键盘监听权限记在「真正在跑的那个程序」上。TypePulse 启动后 exec 的是 `venv/bin/python`，进程可执行文件就是 python，所以必须给它授权。给它外面套一层 App 壳再授权是没用的——这条我们踩过，日志会一直报「无法创建按键监听」。
+**为什么一定要打包成 App**：macOS 的键盘监听权限记在「真正在跑的那个可执行文件」上。如果直接用 `python voice_input.py` 跑，系统设置里会出现一条叫 `python` 的授权项，用户看到会以为半成品；而且这样还依赖你本机那份 python 环境，别人电脑上路径不一样就跑不起来。打包成 `.app` 之后，权限记在 `TypePulse` 上，有名字有图标，运行环境也是自带的。
 
 ---
 
@@ -277,7 +295,7 @@ FLAGMAP = {54: Quartz.kCGEventFlagMaskCommand}   # 这个要手改
 
 ## 开机自启
 
-双击 `安装开机自启.command` 走一遍即可，详见上面「第 8 步」。
+双击 `安装 TypePulse.command` 走一遍即可，详见上面「第 8 步」。
 
 它做的事，手动版本是这样：
 
@@ -310,7 +328,7 @@ launchctl bootout gui/$(id -u)/com.typepulse.agent
 看 `~/.voiceinput/voiceinput.log`。如果写着「无法创建按键监听，请检查输入监控权限」，去系统设置补权限再重启。
 
 **重启电脑之后不能用了？**
-说明还没装开机自启，跑一次 `安装开机自启.command`。装好之后它会跟着系统一起起来。
+说明还没装开机自启，跑一次 `安装 TypePulse.command`。装好之后它会跟着系统一起起来。
 
 **文字在剪贴板里，没进输入框？**
 焦点不在可编辑区域。点一下输入框，Cmd+V。
@@ -342,13 +360,16 @@ launchctl bootout gui/$(id -u)/com.typepulse.agent
 
 ```
 .
-├── voice_input.py              # macOS 主程序，单文件
+├── voice_input.py              # 主程序，单文件
+├── 安装 TypePulse.command       # 一键装：环境 + 打包成 App + 开机自启
+├── 设置 API Key.command         # 图形化填两个 Key，不用开文件
+├── 启动语音输入.command          # 手动重启服务
+├── 提示音开关.command            # 一键开关提示音
 ├── config.example.json         # 配置模板
 ├── requirements.txt
-├── 启动语音输入.command
-├── 提示音开关.command
-├── 安装开机自启.command        # 写 launchd 配置 + 引导授权
-├── docs/                       # 演示动图与状态截图
+├── AGENT_PROMPT.md             # 给 AI 助手的安装提示词
+├── assets/                     # 应用图标
+└── docs/                       # 演示动图与状态截图
 ```
 
 ---
