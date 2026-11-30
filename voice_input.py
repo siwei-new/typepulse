@@ -658,6 +658,25 @@ def request_permissions():
         log("请求辅助功能弹窗失败 " + repr(e))
 
 
+PRIVACY_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+
+
+def open_privacy_pane():
+    try:
+        subprocess.Popen(["open", PRIVACY_URL])
+        return True
+    except Exception as e:
+        log("打开权限设置失败 " + repr(e))
+        return False
+
+
+def perm_ok():
+    try:
+        return bool(AXIsProcessTrusted())
+    except Exception:
+        return True
+
+
 MON = {"token": None}
 
 
@@ -688,6 +707,21 @@ def install_monitor():
         log("挂监听失败 " + repr(e))
 
 
+def set_perm_item(ok):
+    """菜单里的权限状态行，点一下就能跳到系统设置。"""
+    item = STATUS.get("perm_item")
+    if item is not None:
+        try:
+            if ok:
+                item.setTitle_("辅助功能权限：已授权 ✓")
+                item.setEnabled_(False)
+            else:
+                item.setTitle_("辅助功能权限：未授权，点这里去开 →")
+                item.setEnabled_(True)
+        except Exception:
+            pass
+
+
 def perm_watch():
     """每 2 秒看一次授权状态：没授权就弹系统框 + 提示，授权了就立刻可用。"""
     from ApplicationServices import AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt
@@ -701,6 +735,7 @@ def perm_watch():
             ok = True
         if ok != last:
             last = ok
+            AppHelper.callAfter(lambda v=ok: set_perm_item(v))
             if ok:
                 log("辅助功能授权=True，监听就绪")
                 set_status("已就绪")
@@ -716,15 +751,11 @@ def perm_watch():
                         AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
                     except Exception as e:
                         log("请求辅助功能失败 " + repr(e))
-                    try:
-                        subprocess.Popen(["open",
-                                          "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
-                    except Exception:
-                        pass
+                    open_privacy_pane()
         time.sleep(2)
 
 
-STATUS = {"item": None, "state": None, "handler": None}
+STATUS = {"item": None, "state": None, "perm_item": None, "handler": None}
 
 
 def set_status(text):
@@ -742,6 +773,9 @@ class MenuHandler(NSObject):
             AppHelper.callAfter(lambda: setup_config_dialog(False))
         except Exception as e:
             log("打开设置失败 " + repr(e))
+
+    def openAccessibility_(self, sender):
+        open_privacy_pane()
 
     def toggleSound_(self, sender):
         cfg["sound"] = bool(sender.state())
@@ -786,6 +820,14 @@ def build_status_item():
         st = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("状态：启动中…", "", "")
         st.setEnabled_(False)
         menu.addItem_(st)
+
+        pm = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "辅助功能权限：已授权 ✓" if perm_ok() else "辅助功能权限：未授权，点这里去开 →",
+            "openAccessibility:", "")
+        pm.setTarget_(h)
+        pm.setEnabled_(False if perm_ok() else True)
+        menu.addItem_(pm)
+
         menu.addItem_(NSMenuItem.separatorItem())
 
         i1 = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("设置模型 API…", "openSettings:", ",")
@@ -815,6 +857,7 @@ def build_status_item():
         item.setMenu_(menu)
         STATUS["item"] = item
         STATUS["state"] = st
+        STATUS["perm_item"] = pm
         STATUS["handler"] = h
         log("菜单栏图标已就绪")
     except Exception as e:
@@ -833,6 +876,9 @@ def setup_config_dialog(first_time=None):
         app.activateIgnoringOtherApps_(True)
 
         alert = NSAlert.alloc().init()
+        ok_perm = perm_ok()
+        perm_line = ("辅助功能权限：已授权 ✓" if ok_perm
+                     else "辅助功能权限：未授权 ⚠️  不开启就插不进任何输入框")
         alert.setMessageText_("TypePulse 首次设置" if first_time else "TypePulse 设置")
         if first_time:
             alert.setInformativeText_(
@@ -840,10 +886,12 @@ def setup_config_dialog(first_time=None):
                 "① 阿里云百炼（语音识别）\n"
                 "    bailian.console.aliyun.com → 右上角 API-KEY\n"
                 "② DeepSeek（文字整理）\n"
-                "    platform.deepseek.com/api_keys")
+                "    platform.deepseek.com/api_keys\n\n" + perm_line)
         else:
-            alert.setInformativeText_("改完保存立即生效，不用重启。")
+            alert.setInformativeText_("改完保存立即生效，不用重启。\n\n" + perm_line)
         alert.addButtonWithTitle_("保存并开始" if first_time else "保存")
+        if not ok_perm:
+            alert.addButtonWithTitle_("打开权限设置")
         alert.addButtonWithTitle_("稍后再说" if first_time else "取消")
 
         box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 440, 152))
@@ -892,7 +940,9 @@ def setup_config_dialog(first_time=None):
 
         alert.setAccessoryView_(box)
 
-        if alert.runModal() == 1000:
+        resp = alert.runModal()
+        save_mask = 1000 if ok_perm else 1001
+        if resp in (1000, save_mask):
             cfg["aliyun_key"] = f1.stringValue().strip()
             cfg["deepseek_key"] = f2.stringValue().strip()
             sel = pop.titleOfSelectedItem() or ""
@@ -902,6 +952,9 @@ def setup_config_dialog(first_time=None):
             log("设置已保存 model=%s sound=%s" % (cfg["deepseek_model"], cfg["sound"]))
             if cfg.get("sound", True):
                 play("Glass")
+            if not ok_perm:
+                log("引导用户去开辅助功能权限")
+                open_privacy_pane()
             return True
     except Exception as e:
         log("配置面板失败 " + repr(e))
