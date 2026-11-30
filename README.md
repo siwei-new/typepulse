@@ -156,7 +156,38 @@ python3 -m venv venv
 cd ~/.voiceinput && ./venv/bin/python voice_input.py
 ```
 
-日志里出现「服务启动」就可以按右 Command 了。日志在 `~/.voiceinput/voiceinput.log`。
+**启动成功的标志**：日志里出现这一行——
+
+```
+服务启动：右Command 点一下=轻度，按住=深度，声纹浮窗已就绪
+```
+
+紧接着还应该有一行 `辅助功能授权=True`。如果看到的是「无法创建按键监听，请检查输入监控权限」，说明第 5 步的权限没给全，回上一步补齐，然后退出终端重开。
+
+### 7. 第一次用，按这个顺序试
+
+不用急着配置，先确认它能听见、能落字：
+
+1. 随便打开一个能打字的地方 —— 备忘录、TextEdit、浏览器的搜索框都行，**先点一下输入框，让光标在里面闪**
+2. 按住右 Command 说一句话，比如"今天天气不错"，松手
+3. 看到浮窗白条跟着你的声音跳 → 松手后变灰条「整理中…」→ 变绿条「已插入 N 字」
+4. 同时输入框里出现文字，结束
+
+如果第 3 步变红，看那行红字写的是什么：`没听清，再说一次` 是识别失败，`没听到声音，检查麦克风` 是麦克风权限没给。
+
+### 8. 设成开机自启（强烈建议）
+
+不设的话，电脑一重启工具就没了，每次都得手动开一次。
+
+双击 `安装开机自启.command`，它会自动做好 App 包和后台登记，然后弹出一个授权面板，需要你手动点三下（系统规定，脚本代替不了）：
+
+1. 「辅助功能」里点 ＋ 添加 TypePulse
+2. 「输入监控」里点 ＋ 添加 TypePulse
+3. 「麦克风」里确认 TypePulse 已勾选
+
+做完回终端按回车，它会重启一次服务并告诉你成没成。
+
+**为什么非要包成一个 App**：macOS 只给"应用"发键盘监听权限。如果直接用 launchd 去跑 python 脚本，系统不认，永远报「无法创建按键监听」。这是很多人第一次配自启会踩的坑。
 
 ---
 
@@ -246,12 +277,30 @@ FLAGMAP = {54: Quartz.kCGEventFlagMaskCommand}   # 这个要手改
 
 ## 开机自启
 
+双击 `安装开机自启.command` 走一遍即可，详见上面「第 8 步」。
+
+它做的事，手动版本是这样：
+
 ```bash
-cp com.ane.voiceinput.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/com.ane.voiceinput.plist
+# TypePulse.app 已经由脚本生成在 ~/Applications/
+launchctl bootout gui/$(id -u)/com.typepulse.agent 2>/dev/null
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.typepulse.agent.plist
 ```
 
-plist 里的路径要改成你自己的用户名。这一步会弹系统授权窗，需要本人点「允许」。
+**验证是否真的起来了**：
+
+```bash
+launchctl list | grep typepulse      # 第二列是退出码，0 或 - 表示正常
+tail -5 ~/.voiceinput/voiceinput.log # 应该看到「服务启动」和「辅助功能授权=True」
+```
+
+想临时关掉自启：
+
+```bash
+launchctl bootout gui/$(id -u)/com.typepulse.agent
+```
+
+⚠️ 注意：launchd 的 keep-alive 策略是「只有异常退出才重启」。所以如果你手动 kill 它，它会在 10 秒内自己回来；想彻底停就用上面的 `bootout`。
 
 ---
 
@@ -259,6 +308,9 @@ plist 里的路径要改成你自己的用户名。这一步会弹系统授权�
 
 **按了没反应？**
 看 `~/.voiceinput/voiceinput.log`。如果写着「无法创建按键监听，请检查输入监控权限」，去系统设置补权限再重启。
+
+**重启电脑之后不能用了？**
+说明还没装开机自启，跑一次 `安装开机自启.command`。装好之后它会跟着系统一起起来。
 
 **文字在剪贴板里，没进输入框？**
 焦点不在可编辑区域。点一下输入框，Cmd+V。
@@ -295,7 +347,7 @@ plist 里的路径要改成你自己的用户名。这一步会弹系统授权�
 ├── requirements.txt
 ├── 启动语音输入.command
 ├── 提示音开关.command
-├── com.ane.voiceinput.plist    # 开机自启模板
+├── 安装开机自启.command        # 生成 App + 登记 launchd + 引导授权
 ├── docs/                       # 演示动图与状态截图
 ```
 
