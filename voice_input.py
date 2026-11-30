@@ -703,10 +703,12 @@ def perm_watch():
             last = ok
             if ok:
                 log("辅助功能授权=True，监听就绪")
+                set_status("已就绪")
                 AppHelper.callAfter(install_monitor)
                 set_phase("ok", 2.0, "已就绪，可以说话了")
             else:
                 log("辅助功能授权=False，需要用户授权")
+                set_status("需要授权")
                 set_phase("err", 3600, "需要授权：系统设置 → 隐私 → 辅助功能")
                 if not asked:
                     asked = True
@@ -722,43 +724,187 @@ def perm_watch():
         time.sleep(2)
 
 
-def setup_config_dialog():
-    """首次运行：弹原生窗口让用户粘贴两个 Key，不用去翻隐藏配置文件"""
+STATUS = {"item": None, "state": None, "handler": None}
+
+
+def set_status(text):
     try:
-        from AppKit import NSAlert, NSTextField, NSView, NSMakeRect, NSApplication
+        if STATUS.get("state") is not None:
+            STATUS["state"].setTitle_("状态：" + text)
+    except Exception:
+        pass
+
+
+class MenuHandler(NSObject):
+    def openSettings_(self, sender):
+        try:
+            from PyObjCTools import AppHelper
+            AppHelper.callAfter(lambda: setup_config_dialog(False))
+        except Exception as e:
+            log("打开设置失败 " + repr(e))
+
+    def toggleSound_(self, sender):
+        cfg["sound"] = bool(sender.state())
+        save_cfg()
+        log("提示音=%s" % cfg["sound"])
+
+    def openLog_(self, sender):
+        subprocess.Popen(["open", LOG_PATH])
+
+    def openFolder_(self, sender):
+        subprocess.Popen(["open", BASE])
+
+    def quitApp_(self, sender):
+        NSApplication.sharedApplication().terminate_(None)
+
+
+def build_status_item():
+    """菜单栏常驻图标：随时能改 Key、看状态、退出。"""
+    try:
+        from AppKit import NSStatusBar, NSVariableStatusItemLength, NSMenu, NSMenuItem, NSImage
+        bar = NSStatusBar.systemStatusBar()
+        item = bar.statusItemWithLength_(NSVariableStatusItemLength)
+        img = None
+        try:
+            img = NSImage.imageWithSystemSymbolName_accessibilityDescription_("waveform", "TypePulse")
+        except Exception:
+            img = None
+        if img is not None:
+            img.setTemplate_(True)
+            img.setSize_((17.0, 17.0))
+            item.button().setImage_(img)
+        else:
+            item.button().setTitle_("TP")
+        try:
+            item.button().setToolTip_("TypePulse · 按右 Command 说话")
+        except Exception:
+            pass
+
+        h = MenuHandler.alloc().init()
+        menu = NSMenu.alloc().init()
+
+        st = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("状态：启动中…", "", "")
+        st.setEnabled_(False)
+        menu.addItem_(st)
+        menu.addItem_(NSMenuItem.separatorItem())
+
+        i1 = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("设置模型 API…", "openSettings:", ",")
+        i1.setTarget_(h)
+        menu.addItem_(i1)
+
+        i2 = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("提示音", "toggleSound:", "")
+        i2.setTarget_(h)
+        i2.setState_(1 if cfg.get("sound", True) else 0)
+        menu.addItem_(i2)
+
+        menu.addItem_(NSMenuItem.separatorItem())
+
+        i3 = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("打开运行日志", "openLog:", "")
+        i3.setTarget_(h)
+        menu.addItem_(i3)
+
+        i4 = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("打开数据文件夹", "openFolder:", "")
+        i4.setTarget_(h)
+        menu.addItem_(i4)
+
+        menu.addItem_(NSMenuItem.separatorItem())
+        i5 = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("退出 TypePulse", "quitApp:", "q")
+        i5.setTarget_(h)
+        menu.addItem_(i5)
+
+        item.setMenu_(menu)
+        STATUS["item"] = item
+        STATUS["state"] = st
+        STATUS["handler"] = h
+        log("菜单栏图标已就绪")
+    except Exception as e:
+        log("菜单栏创建失败 " + repr(e))
+
+
+def setup_config_dialog(first_time=None):
+    """设置面板：两个 Key + 整理模型 + 提示音，全部可视化。"""
+    if first_time is None:
+        first_time = not (cfg.get("aliyun_key") and cfg.get("deepseek_key"))
+    try:
+        from AppKit import (NSAlert, NSTextField, NSView, NSMakeRect, NSApplication,
+                            NSPopUpButton, NSButton, NSTextField as TF, NSFont,
+                            NSButtonTypeSwitch)
         app = NSApplication.sharedApplication()
         app.activateIgnoringOtherApps_(True)
 
         alert = NSAlert.alloc().init()
-        alert.setMessageText_("TypePulse 首次设置")
-        alert.setInformativeText_(
-            "填入两个 API Key 就能用了，只保存在这台电脑上。\n\n"
-            "① 阿里云百炼（语音识别）\n"
-            "    bailian.console.aliyun.com → 右上角 API-KEY\n"
-            "② DeepSeek（文字整理）\n"
-            "    platform.deepseek.com/api_keys")
-        alert.addButtonWithTitle_("保存并开始")
-        alert.addButtonWithTitle_("稍后再说")
+        alert.setMessageText_("TypePulse 首次设置" if first_time else "TypePulse 设置")
+        if first_time:
+            alert.setInformativeText_(
+                "填入两个 API Key 就能用了，只保存在这台电脑上。\n\n"
+                "① 阿里云百炼（语音识别）\n"
+                "    bailian.console.aliyun.com → 右上角 API-KEY\n"
+                "② DeepSeek（文字整理）\n"
+                "    platform.deepseek.com/api_keys")
+        else:
+            alert.setInformativeText_("改完保存立即生效，不用重启。")
+        alert.addButtonWithTitle_("保存并开始" if first_time else "保存")
+        alert.addButtonWithTitle_("稍后再说" if first_time else "取消")
 
-        box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 430, 66))
-        f1 = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 38, 430, 24))
+        box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 440, 152))
+
+        f1 = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 122, 440, 26))
         f1.setPlaceholderString_("粘贴阿里云百炼 API Key")
         f1.setStringValue_(cfg.get("aliyun_key", ""))
-        f2 = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 4, 430, 24))
+        box.addSubview_(f1)
+
+        f2 = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 90, 440, 26))
         f2.setPlaceholderString_("粘贴 DeepSeek API Key")
         f2.setStringValue_(cfg.get("deepseek_key", ""))
-        box.addSubview_(f1)
         box.addSubview_(f2)
+
+        lab = TF.alloc().initWithFrame_(NSMakeRect(0, 60, 78, 20))
+        lab.setStringValue_("整理模型")
+        lab.setBezeled_(False)
+        lab.setDrawsBackground_(False)
+        lab.setEditable_(False)
+        lab.setSelectable_(False)
+        lab.setFont_(NSFont.systemFontOfSize_(12))
+        box.addSubview_(lab)
+
+        pop = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(80, 55, 260, 28), False)
+        pop.addItemsWithTitles_(["deepseek-chat（快，推荐）", "deepseek-reasoner（更慢更细）"])
+        cur = cfg.get("deepseek_model", "deepseek-chat")
+        pop.selectItemWithTitle_("deepseek-reasoner（更慢更细）" if cur == "deepseek-reasoner"
+                                 else "deepseek-chat（快，推荐）")
+        box.addSubview_(pop)
+
+        chk = NSButton.alloc().initWithFrame_(NSMakeRect(0, 30, 440, 20))
+        chk.setButtonType_(NSButtonTypeSwitch)
+        chk.setTitle_("开始和结束时播放提示音")
+        chk.setState_(1 if cfg.get("sound", True) else 0)
+        chk.setFont_(NSFont.systemFontOfSize_(12))
+        box.addSubview_(chk)
+
+        tip = TF.alloc().initWithFrame_(NSMakeRect(0, 6, 440, 18))
+        tip.setStringValue_("快捷键：右 Command 点一下 = 轻度，按住说话 = 深度")
+        tip.setBezeled_(False)
+        tip.setDrawsBackground_(False)
+        tip.setEditable_(False)
+        tip.setSelectable_(False)
+        tip.setFont_(NSFont.systemFontOfSize_(11))
+        box.addSubview_(tip)
+
         alert.setAccessoryView_(box)
 
         if alert.runModal() == 1000:
             cfg["aliyun_key"] = f1.stringValue().strip()
             cfg["deepseek_key"] = f2.stringValue().strip()
+            sel = pop.titleOfSelectedItem() or ""
+            cfg["deepseek_model"] = "deepseek-reasoner" if "reasoner" in sel else "deepseek-chat"
+            cfg["sound"] = bool(chk.state())
             save_cfg()
-            log("首次配置已保存")
+            log("设置已保存 model=%s sound=%s" % (cfg["deepseek_model"], cfg["sound"]))
+            if cfg.get("sound", True):
+                play("Glass")
             return True
     except Exception as e:
-        log("配置向导失败 " + repr(e))
+        log("配置面板失败 " + repr(e))
     return False
 
 
@@ -770,8 +916,9 @@ def main():
         print("已有实例在运行")
         return
     build_ui()
+    build_status_item()
     if not cfg.get("aliyun_key") or not cfg.get("deepseek_key"):
-        setup_config_dialog()
+        setup_config_dialog(True)
     install_monitor()
     threading.Thread(target=perm_watch, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
