@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# TypePulse for macOS —— 右 Command 单键双档（点一下=轻度整理，按住说话=深度整理），带声纹浮窗
+# 语音输入：右 Option 轻整理 / 右 Command 深度整理，带声纹浮窗
 import base64, fcntl, io, json, math, os, queue, re, subprocess, sys, threading, time, wave
 import numpy as np
 import requests
@@ -23,11 +23,34 @@ CFG_PATH = os.path.join(BASE, "config.json")
 LOG_PATH = os.path.join(BASE, "voiceinput.log")
 SR = 16000
 
-cfg = json.load(open(CFG_PATH))
+try:
+    cfg = json.load(open(CFG_PATH))
+except Exception:
+    os.makedirs(BASE, exist_ok=True)
+    cfg = {}
+    try:
+        with open(CFG_PATH, "w") as _f:
+            json.dump({"deepseek_model": "deepseek-chat", "hotkey_keycode": 54,
+                       "hotkey_name": "右 Command", "sound": True}, _f, ensure_ascii=False, indent=2)
+        os.chmod(CFG_PATH, 0o600)
+    except Exception:
+        pass
+
 HOTKEY = int(cfg.get("hotkey_keycode", 54))
 KEYMAP = {HOTKEY: "cmd"}
 FLAGMAP = {54: Quartz.kCGEventFlagMaskCommand}
 HOLD_DEEP = 0.5
+
+
+def save_cfg():
+    try:
+        with open(CFG_PATH, "w") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.chmod(CFG_PATH, 0o600)
+        return True
+    except Exception as e:
+        log("保存配置失败 " + repr(e))
+        return False
 
 # 界面状态：phase = idle / rec / think / ok / err
 UI = {"phase": "idle", "until": 0.0, "shown": False, "level": 0.0, "msg": ""}
@@ -617,19 +640,126 @@ def cb(proxy, type_, event, refcon):
     return event
 
 
-def tap_loop():
-    mask = Quartz.CGEventMaskBit(Quartz.kCGEventFlagsChanged)
-    tap = Quartz.CGEventTapCreate(Quartz.kCGSessionEventTap, Quartz.kCGHeadInsertEventTap,
-                                  0, mask, cb, None)
-    if not tap:
-        log("无法创建按键监听，请检查输入监控权限")
-        print("TAP 创建失败")
-        os._exit(1)
-    tap_holder["tap"] = tap
-    src = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
-    Quartz.CFRunLoopAddSource(Quartz.CFRunLoopGetCurrent(), src, Quartz.kCFRunLoopCommonModes)
-    Quartz.CGEventTapEnable(tap, True)
-    Quartz.CFRunLoopRun()
+def request_permissions():
+    """让系统自己弹授权框，并把 App 登记进授权列表。
+    比让用户手动去列表里拖 App 可靠得多。"""
+    try:
+        Quartz.CGRequestListenEventAccess()   # 输入监控
+    except Exception as e:
+        log("请求输入监控失败 " + repr(e))
+    try:
+        Quartz.CGRequestPostEventAccess()     # 辅助功能
+    except Exception as e:
+        log("请求辅助功能失败 " + repr(e))
+    try:
+        from ApplicationServices import AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt
+        AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
+    except Exception as e:
+        log("请求辅助功能弹窗失败 " + repr(e))
+
+
+MON = {"token": None}
+
+
+def install_monitor():
+    """全局按键监听。用 NSEvent 而不是 CGEventTap，
+    这样只需要"辅助功能"一个权限，不用碰"输入监控"。"""
+    try:
+        from AppKit import NSEventMaskFlagsChanged, NSEventModifierFlagCommand
+        if MON["token"]:
+            try:
+                NSEvent.removeMonitor_(MON["token"])
+            except Exception:
+                pass
+            MON["token"] = None
+
+        def handler(ev):
+            try:
+                if ev.keyCode() == HOTKEY:
+                    down = bool(ev.modifierFlags() & NSEventModifierFlagCommand)
+                    events.put(("press" if down else "release", time.time(), KEYMAP[HOTKEY]))
+            except Exception as e:
+                log("监听回调错误 " + repr(e))
+
+        MON["token"] = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
+            NSEventMaskFlagsChanged, handler)
+        log("按键监听已挂上(NSEvent)")
+    except Exception as e:
+        log("挂监听失败 " + repr(e))
+
+
+def perm_watch():
+    """每 2 秒看一次授权状态：没授权就弹系统框 + 提示，授权了就立刻可用。"""
+    from ApplicationServices import AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt
+    from PyObjCTools import AppHelper
+    last = None
+    asked = False
+    while True:
+        try:
+            ok = bool(AXIsProcessTrusted())
+        except Exception:
+            ok = True
+        if ok != last:
+            last = ok
+            if ok:
+                log("辅助功能授权=True，监听就绪")
+                AppHelper.callAfter(install_monitor)
+                set_phase("ok", 2.0, "已就绪，可以说话了")
+            else:
+                log("辅助功能授权=False，需要用户授权")
+                set_phase("err", 3600, "需要授权：系统设置 → 隐私 → 辅助功能")
+                if not asked:
+                    asked = True
+                    try:
+                        AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
+                    except Exception as e:
+                        log("请求辅助功能失败 " + repr(e))
+                    try:
+                        subprocess.Popen(["open",
+                                          "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
+                    except Exception:
+                        pass
+        time.sleep(2)
+
+
+def setup_config_dialog():
+    """首次运行：弹原生窗口让用户粘贴两个 Key，不用去翻隐藏配置文件"""
+    try:
+        from AppKit import NSAlert, NSTextField, NSView, NSMakeRect, NSApplication
+        app = NSApplication.sharedApplication()
+        app.activateIgnoringOtherApps_(True)
+
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("TypePulse 首次设置")
+        alert.setInformativeText_(
+            "填入两个 API Key 就能用了，只保存在这台电脑上。\n\n"
+            "① 阿里云百炼（语音识别）\n"
+            "    bailian.console.aliyun.com → 右上角 API-KEY\n"
+            "② DeepSeek（文字整理）\n"
+            "    platform.deepseek.com/api_keys")
+        alert.addButtonWithTitle_("保存并开始")
+        alert.addButtonWithTitle_("稍后再说")
+
+        box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 430, 66))
+        f1 = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 38, 430, 24))
+        f1.setPlaceholderString_("粘贴阿里云百炼 API Key")
+        f1.setStringValue_(cfg.get("aliyun_key", ""))
+        f2 = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 4, 430, 24))
+        f2.setPlaceholderString_("粘贴 DeepSeek API Key")
+        f2.setStringValue_(cfg.get("deepseek_key", ""))
+        box.addSubview_(f1)
+        box.addSubview_(f2)
+        alert.setAccessoryView_(box)
+
+        if alert.runModal() == 1000:
+            cfg["aliyun_key"] = f1.stringValue().strip()
+            cfg["deepseek_key"] = f2.stringValue().strip()
+            save_cfg()
+            log("首次配置已保存")
+            return True
+    except Exception as e:
+        log("配置向导失败 " + repr(e))
+    return False
 
 
 def main():
@@ -640,7 +770,10 @@ def main():
         print("已有实例在运行")
         return
     build_ui()
-    threading.Thread(target=tap_loop, daemon=True).start()
+    if not cfg.get("aliyun_key") or not cfg.get("deepseek_key"):
+        setup_config_dialog()
+    install_monitor()
+    threading.Thread(target=perm_watch, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
     log("服务启动：右Command 点一下=轻度，按住=深度，声纹浮窗已就绪")
     log("辅助功能授权=%s 当前焦点=%r" % (AXIsProcessTrusted(), focus_info()))
