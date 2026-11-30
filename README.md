@@ -42,7 +42,7 @@
 
 ### 第 2 步：装 App
 
-1. 打开 [Releases](https://github.com/siwei-new/typepulse/releases)，下载 `TypePulse.zip`。
+1. 打开 [Releases](https://github.com/siwei-new/typepulse/releases/latest)，下载最新的 `TypePulse-v1.2.0.zip`（或任何标着 Latest 的那个）。
 2. 解压，把 **TypePulse.app** 拖进「应用程序」文件夹。
 3. 双击 TypePulse。
 
