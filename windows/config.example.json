@@ -1,7 +1,0 @@
-{
-  "aliyun_key": "在这里填阿里云百炼的 API Key",
-  "deepseek_key": "在这里填 DeepSeek 的 API Key",
-  "deepseek_model": "deepseek-chat",
-  "hotkey_name": "右 Ctrl",
-  "sound": true
-}

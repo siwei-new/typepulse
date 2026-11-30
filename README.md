@@ -92,35 +92,15 @@ TypePulse 的定位是：**你说人话，它给你能直接发出去的书面�
 
 ## 平台支持
 
-### macOS ✅ 完整可用
+### macOS ✅ 当前唯一支持的平台
 
-当前版本就是为 macOS 写的，在 macOS 14 / 15 上测试通过。右下角那个 `⌘` 是右 Command 键。
+这份工具是为 macOS 写的，在 macOS 14 / 15 上测试通过。它依赖四项 macOS 专有能力：Quartz 全局按键监听、AppKit 浮窗、AppleScript 模拟 Cmd+V、Accessibility 接口判断光标位置。
 
-### Windows ⚠️ 需要移植，仓库里带了一份参考实现
+### Windows / Linux ⏳ 暂不支持
 
-**先说清楚：这份 macOS 代码不能直接在 Windows 上跑。** 它依赖四块 macOS 专有 API：
+不是"把 Command 换成 Ctrl"就能跑——这四块壳在 Windows 上全都要重写，Linux 同理。目前把精力集中在把 macOS 版打磨到足够稳，跨平台等这一版形态稳定之后再考虑。
 
-| 能力 | macOS 用什么 | Windows 对应什么 |
-| --- | --- | --- |
-| 全局热键监听 | Quartz `CGEventTap` | `keyboard` 库 / `RegisterHotKey` |
-| 浮窗 | AppKit `NSPanel` | tkinter / PyQt |
-| 模拟粘贴 | `System Events keystroke "v" using command down` | `keyboard.send('ctrl+v')` |
-| 判断焦点是否可输入 | Accessibility API（AXUIElement） | UI Automation（`uiautomation`） |
-
-所以快捷键不是简单"把 Command 换成 Control"就能跑——**Windows 上整个壳要换掉**。
-
-不过底层三件事（录音、调 API、整理文本）是跨平台的。仓库里的 `windows/typepulse_win.py` 是一份可运行的参考实现：
-
-- 快捷键：**右 Ctrl**（对应 macOS 的右 Command）
-- 轻按/按住语义完全一致
-- 用的是同一套阿里云 + DeepSeek 接口，同一份 `config.json`
-- 浮窗用 tkinter，落字用剪贴板 + `ctrl+v`
-
-它属于**实验性实现，没有在 Windows 实机充分验证**，适合懂一点 Python 的人拿去跑通、改顺手。跑之前看 `windows/README.md`。
-
-### Linux ❌ 未支持
-
-`sounddevice` 能录，`xdotool` 能模拟粘贴，但热键和浮窗都要重写。没有现成实现，理论路径同上。
+底层三件事是通用的：录音（sounddevice）、调识别接口、调整理接口。真要移植，需要替换的只有四块：全局热键、浮窗、模拟粘贴、焦点判断。
 
 ---
 
@@ -247,8 +227,6 @@ FLAGMAP = {54: Quartz.kCGEventFlagMaskCommand}   # 这个要手改
 
 别用左 Command，会和系统快捷键打架。微信把右 Option 占了当自己的语音键，所以默认避开它。
 
-Windows 版改的是 `windows/typepulse_win.py` 顶部的 `HOTKEY = "right ctrl"`，换成 `"right alt"`、`"f9"` 都行。
-
 ---
 
 ## 配置项
@@ -319,17 +297,13 @@ plist 里的路径要改成你自己的用户名。这一步会弹系统授权�
 ├── 提示音开关.command
 ├── com.ane.voiceinput.plist    # 开机自启模板
 ├── docs/                       # 演示动图与状态截图
-└── windows/
-    ├── typepulse_win.py        # Windows 参考实现（实验性）
-    ├── requirements.txt
-    └── README.md
 ```
 
 ---
 
 ## 已知限制
 
-- macOS 版与 Windows 版是两套壳，共用一个思路和一套 API
+- 只支持 macOS，Windows 与 Linux 暂未支持
 - 豆包等不开放无障碍树的应用，无法识别"忘了点输入框"，只能剪贴板兜底
 - 不做流式边说边出字，是"说完出整段"——流式要长连接，稳定性会掉
 - 单实例运行，第二次启动会被 `run.lock` 挡住
