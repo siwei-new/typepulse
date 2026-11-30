@@ -4,3 +4,4 @@ sounddevice>=0.4.6
 pyobjc-framework-Cocoa>=9.0
 pyobjc-framework-Quartz>=9.0
 pyobjc-framework-ApplicationServices>=9.0
+pyobjc-framework-AVFoundation>=9.0
