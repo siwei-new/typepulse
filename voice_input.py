@@ -6,7 +6,8 @@ import requests
 import sounddevice as sd
 import Quartz
 import objc
-from ApplicationServices import (AXUIElementCreateSystemWide, AXUIElementCopyAttributeValue,
+from ApplicationServices import (AXUIElementCreateSystemWide, AXUIElementCreateApplication,
+                                AXUIElementCopyAttributeValue, AXUIElementSetAttributeValue,
                                 kAXFocusedUIElementAttribute, kAXRoleAttribute, AXIsProcessTrusted,
                                 AXUIElementSetMessagingTimeout)
 from AppKit import (
@@ -390,6 +391,21 @@ TEXT_ROLES = ("AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSec
 
 
 def focused_el():
+    """取当前有焦点的元素。
+    先问前台 App 自己（豆包、Chrome 这类 Electron/Chromium 应用也能答），
+    系统级接口对它们常常直接报错，所以放在后面兜底。"""
+    try:
+        from AppKit import NSWorkspace
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        pid = app.processIdentifier() if app else 0
+        if pid and pid != os.getpid():
+            root = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(root, 0.8)
+            err, el = AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute, None)
+            if err == 0 and el is not None:
+                return el
+    except Exception:
+        pass
     try:
         sysw = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sysw, 1.0)
@@ -399,6 +415,18 @@ def focused_el():
         return el
     except Exception:
         return None
+
+
+def el_role(el):
+    if el is None:
+        return None
+    try:
+        e, r = AXUIElementCopyAttributeValue(el, kAXRoleAttribute, None)
+        if e == 0 and r:
+            return str(r)
+    except Exception:
+        pass
+    return None
 
 
 def ax_text(el):
@@ -428,14 +456,12 @@ def front_is_desktop():
 def focus_info():
     """返回 (True/False/None, 角色名或错误信息)"""
     try:
-        sysw = AXUIElementCreateSystemWide()
-        err, el = AXUIElementCopyAttributeValue(sysw, kAXFocusedUIElementAttribute, None)
-        if err or el is None:
-            return None, "AXerr%s" % err
-        err2, role = AXUIElementCopyAttributeValue(el, kAXRoleAttribute, None)
-        if err2 or not role:
-            return None, "roleErr%s" % err2
-        r = str(role)
+        el = focused_el()
+        if el is None:
+            return None, "no-focus"
+        r = el_role(el)
+        if not r:
+            return None, "no-role"
         return (r in TEXT_ROLES), r
     except Exception as ex:
         return None, repr(ex)[:60]
@@ -446,37 +472,51 @@ def text_focus_state():
 
 
 def paste(text):
-    st, role = focus_info()
+    """往光标处送字。返回：
+    ok   = 确认已经插进去了（绿色）
+    clip = 没找到输入框，或插了但验证不了（橙色，文字在剪贴板里）"""
+    el = focused_el()
+    role = el_role(el)
+    st = bool(role and role in TEXT_ROLES)
     log("粘贴前焦点=%r role=%s 前台桌面=%s" % (st, role, front_is_desktop()))
-    if front_is_desktop():
+
+    if front_is_desktop() or not st:
         subprocess.run(["pbcopy"], input=text.encode("utf-8"))
-        log("前台是桌面，没有输入框，文字留在剪贴板")
+        log("没有可落字的输入框，文字留在剪贴板")
         return "clip"
 
     old = subprocess.run(["pbpaste"], capture_output=True).stdout
-    before = ax_text(focused_el()) if st is True else None
+    before = ax_text(el)
     subprocess.run(["pbcopy"], input=text.encode("utf-8"))
-    time.sleep(0.06)
+    time.sleep(0.05)
     subprocess.run(["osascript", "-e",
                     'tell application "System Events" to keystroke "v" using command down'],
                    capture_output=True)
-    time.sleep(0.35)
+    time.sleep(0.3)
 
-    if st is True:
-        after = ax_text(focused_el())
+    # 回读校验：只看焦点元素里有没有刚送进去的那段字
+    probe = text.strip()[:10]
+    ok = False
+    for _ in range(4):
+        after = ax_text(el)
         if after is None:
-            log("焦点可读但取不到文本值，剪贴板保留兜底")
-            return "unknown"
-        inserted = text[:12] in after or after != before
-        if not inserted:
-            log("粘贴后校验未通过，文字留在剪贴板")
-            return "clip"
-    else:
-        log("焦点读不到（该应用不开放），剪贴板保留兜底")
-        return "unknown"
+            el = focused_el()
+            after = ax_text(el)
+        if after:
+            if probe and probe in after:
+                ok = True
+                break
+            if not probe and before is not None and after != before:
+                ok = True
+                break
+        time.sleep(0.12)
 
-    subprocess.run(["pbcopy"], input=old)
-    return "ok"
+    if ok:
+        subprocess.run(["pbcopy"], input=old)
+        return "ok"
+
+    log("粘贴后没读到变化，文字留在剪贴板给用户手动粘贴")
+    return "clip"
 
 
 def process(audio, mode="light"):
@@ -525,11 +565,9 @@ def process(audio, mode="light"):
         res = paste(out)
         play("Glass")
         if res == "clip":
-            set_phase("ok", 4.5, "已复制 · 点输入框后 Cmd+V", tone="warn")
-        elif res == "unknown":
-            set_phase("ok", 1.2, "已插入 %d 字" % len(out))
+            set_phase("ok", 4.5, "已复制 · 点输入框按 ⌘V 粘贴", tone="warn")
         else:
-            set_phase("ok", 1.0, "已插入 %d 字" % len(out))
+            set_phase("ok", 1.2, "已插入 %d 字" % len(out))
         log("完成 总计%.2fs" % (t2 - t0))
     except Exception as e:
         log("错误 " + repr(e))
@@ -777,6 +815,9 @@ class MenuHandler(NSObject):
     def openAccessibility_(self, sender):
         open_privacy_pane()
 
+    def openPermWindow_(self, sender):
+        show_perm_window()
+
     def toggleSound_(self, sender):
         cfg["sound"] = bool(sender.state())
         save_cfg()
@@ -830,6 +871,10 @@ def build_status_item():
 
         menu.addItem_(NSMenuItem.separatorItem())
 
+        i0 = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("权限设置…", "openPermWindow:", "")
+        i0.setTarget_(h)
+        menu.addItem_(i0)
+
         i1 = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("设置模型 API…", "openSettings:", ",")
         i1.setTarget_(h)
         menu.addItem_(i1)
@@ -862,6 +907,103 @@ def build_status_item():
         log("菜单栏图标已就绪")
     except Exception as e:
         log("菜单栏创建失败 " + repr(e))
+
+
+PERMWIN = {"panel": None, "title": None, "status": None, "btn": None, "handler": None, "timer": None}
+
+
+class PermWinHandler(NSObject):
+    def openPerm_(self, sender):
+        open_privacy_pane()
+
+    def closeWin_(self, sender):
+        try:
+            PERMWIN["panel"].orderOut_(None)
+        except Exception:
+            pass
+
+    def refresh_(self, timer):
+        update_perm_window()
+
+
+def update_perm_window():
+    try:
+        ok = perm_ok()
+        if PERMWIN.get("title") is not None:
+            PERMWIN["title"].setStringValue_("权限已齐全" if ok else "还差 1 项权限")
+        if PERMWIN.get("status") is not None:
+            if ok:
+                PERMWIN["status"].setStringValue_("已授权 ✓")
+                PERMWIN["status"].setTextColor_(NSColor.systemGreenColor())
+            else:
+                PERMWIN["status"].setStringValue_("未授权")
+                PERMWIN["status"].setTextColor_(NSColor.systemOrangeColor())
+        if PERMWIN.get("btn") is not None:
+            PERMWIN["btn"].setHidden_(bool(ok))
+    except Exception as e:
+        log("刷新权限窗口失败 " + repr(e))
+
+
+def build_perm_window():
+    from AppKit import (NSPanel, NSWindowStyleMaskTitled, NSWindowStyleMaskClosable,
+                        NSBackingStoreBuffered, NSMakeRect, NSTextField, NSFont, NSColor,
+                        NSButton, NSBezelStyleRounded, NSTimer, NSApplication)
+    panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+        NSMakeRect(0, 0, 380, 200),
+        NSWindowStyleMaskTitled | NSWindowStyleMaskClosable,
+        NSBackingStoreBuffered, False)
+    panel.setTitle_("TypePulse 权限")
+    panel.setReleasedWhenClosed_(False)
+    panel.center()
+    cv = panel.contentView()
+
+    def label(x, y, w, h, text, size=12, bold=False, gray=False):
+        f = NSTextField.alloc().initWithFrame_(NSMakeRect(x, y, w, h))
+        f.setStringValue_(text)
+        f.setBezeled_(False)
+        f.setDrawsBackground_(False)
+        f.setEditable_(False)
+        f.setSelectable_(False)
+        f.setFont_(NSFont.boldSystemFontOfSize_(size) if bold else NSFont.systemFontOfSize_(size))
+        if gray:
+            f.setTextColor_(NSColor.secondaryLabelColor())
+        cv.addSubview_(f)
+        return f
+
+    t = label(20, 158, 240, 22, "还差 1 项权限", 16, True)
+    label(20, 138, 340, 16, "只这一项。开了就能在任何输入框里说话。", 11, gray=True)
+    label(20, 106, 160, 18, "辅助功能", 13, True)
+    label(20, 88, 300, 16, "读取光标位置，把文字送进输入框", 11, gray=True)
+
+    st = label(250, 106, 110, 18, "未授权", 12)
+    st.setAlignment_(2)  # 右对齐
+
+    h = PermWinHandler.alloc().init()
+    btn = NSButton.alloc().initWithFrame_(NSMakeRect(250, 44, 110, 30))
+    btn.setTitle_("去开启…")
+    btn.setBezelStyle_(NSBezelStyleRounded)
+    btn.setTarget_(h)
+    btn.setAction_("openPerm:")
+    cv.addSubview_(btn)
+
+    label(20, 16, 340, 16, "开启后 2 秒内自动生效，不用重启。", 10, gray=True)
+
+    PERMWIN.update({"panel": panel, "title": t, "status": st, "btn": btn, "handler": h})
+    PERMWIN["timer"] = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+        1.0, h, "refresh:", None, True)
+
+
+def show_perm_window():
+    from AppKit import NSApplication
+    try:
+        if PERMWIN.get("panel") is None:
+            build_perm_window()
+        update_perm_window()
+        PERMWIN["panel"].makeKeyAndOrderFront_(None)
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        log("权限窗口已打开")
+    except Exception as e:
+        log("打开权限窗口失败 " + repr(e))
 
 
 def setup_config_dialog(first_time=None):
