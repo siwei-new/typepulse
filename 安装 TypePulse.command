@@ -75,14 +75,10 @@ cat > "$PLIST" <<PLIST_END
 <dict>
     <key>Label</key><string>$LABEL</string>
     <key>ProgramArguments</key>
-    <array><string>$APP/Contents/MacOS/TypePulse</string></array>
-    <key>WorkingDirectory</key><string>$BASE</string>
+    <array><string>/usr/bin/open</string><string>-a</string><string>$APP</string></array>
     <key>RunAtLoad</key><true/>
-    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-    <key>ThrottleInterval</key><integer>10</integer>
+    <key>KeepAlive</key><false/>
     <key>ProcessType</key><string>Interactive</string>
-    <key>StandardOutPath</key><string>$BASE/stdout.log</string>
-    <key>StandardErrorPath</key><string>$BASE/stderr.log</string>
 </dict>
 </plist>
 PLIST_END
