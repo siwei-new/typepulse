@@ -179,15 +179,15 @@ cd ~/.voiceinput && ./venv/bin/python voice_input.py
 
 不设的话，电脑一重启工具就没了，每次都得手动开一次。
 
-双击 `安装开机自启.command`，它会自动做好 App 包和后台登记，然后弹出一个授权面板，需要你手动点三下（系统规定，脚本代替不了）：
+双击 `安装开机自启.command`，它会写好 launchd 配置并打开授权面板，你需要手动点几下（系统规定，脚本代替不了）：
 
-1. 「辅助功能」里点 ＋ 添加 TypePulse
-2. 「输入监控」里点 ＋ 添加 TypePulse
-3. 「麦克风」里确认 TypePulse 已勾选
+1. 「辅助功能」列表里点左下角 ＋，把 `~/.voiceinput/venv/bin/python` 拖进去，开关打开
+2. 左侧切到「输入监控」，把同一个 python 再拖进去，开关打开
+3. 「麦克风」不用手动加 —— 第一次说话时系统会自己弹窗
 
-做完回终端按回车，它会重启一次服务并告诉你成没成。
+做完回终端按回车，脚本会重启一次服务并告诉你成没成。
 
-**为什么非要包成一个 App**：macOS 只给"应用"发键盘监听权限。如果直接用 launchd 去跑 python 脚本，系统不认，永远报「无法创建按键监听」。这是很多人第一次配自启会踩的坑。
+**为什么授权对象是 python 而不是 TypePulse**：macOS 的键盘监听权限记在「真正在跑的那个程序」上。TypePulse 启动后 exec 的是 `venv/bin/python`，进程可执行文件就是 python，所以必须给它授权。给它外面套一层 App 壳再授权是没用的——这条我们踩过，日志会一直报「无法创建按键监听」。
 
 ---
 
@@ -282,7 +282,7 @@ FLAGMAP = {54: Quartz.kCGEventFlagMaskCommand}   # 这个要手改
 它做的事，手动版本是这样：
 
 ```bash
-# TypePulse.app 已经由脚本生成在 ~/Applications/
+# 脚本已把 plist 写到 ~/Library/LaunchAgents/com.typepulse.agent.plist
 launchctl bootout gui/$(id -u)/com.typepulse.agent 2>/dev/null
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.typepulse.agent.plist
 ```
@@ -347,7 +347,7 @@ launchctl bootout gui/$(id -u)/com.typepulse.agent
 ├── requirements.txt
 ├── 启动语音输入.command
 ├── 提示音开关.command
-├── 安装开机自启.command        # 生成 App + 登记 launchd + 引导授权
+├── 安装开机自启.command        # 写 launchd 配置 + 引导授权
 ├── docs/                       # 演示动图与状态截图
 ```
 

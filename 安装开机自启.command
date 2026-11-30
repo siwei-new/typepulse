@@ -1,103 +1,85 @@
 #!/bin/bash
-# TypePulse 开机自启安装器
-# 双击运行。做三件事：生成 TypePulse.app、登记 launchd、打开授权面板。
-# 之所以要包成 App：macOS 只给「应用」发辅助功能权限，
-# 直接让 launchd 跑 python，永远拿不到键盘监听权限。
+# TypePulse 开机自启安装器（双击运行）
+#
+# 关键点：macOS 的键盘监听权限是记在「真正运行的那个程序」上的。
+# TypePulse 真正跑的是 ~/.voiceinput/venv/bin/python，
+# 所以要在系统设置里给这个 python 授权，而不是给某个 App 授权。
 
 set -e
 BASE="$HOME/.voiceinput"
-APP="$HOME/Applications/TypePulse.app"
+PY="$BASE/venv/bin/python"
 PLIST="$HOME/Library/LaunchAgents/com.typepulse.agent.plist"
 LABEL="com.typepulse.agent"
 
-if [ ! -x "$BASE/venv/bin/python" ]; then
-    echo "没找到 $BASE/venv/bin/python，请先按 README 完成安装。"
+if [ ! -x "$PY" ]; then
+    echo "没找到 $PY，请先按 README 完成安装。"
     read -r -p "按回车退出"
     exit 1
 fi
 
-echo "① 生成 App 包..."
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$HOME/Library/LaunchAgents"
-
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+echo "① 写入开机自启配置..."
+mkdir -p "$HOME/Library/LaunchAgents"
+cat > "$PLIST" <<PLIST_END
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>TypePulse</string>
-    <key>CFBundleDisplayName</key><string>TypePulse</string>
-    <key>CFBundleIdentifier</key><string>com.typepulse.app</string>
-    <key>CFBundleVersion</key><string>1.0</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleExecutable</key><string>TypePulse</string>
-    <key>LSMinimumSystemVersion</key><string>12.0</string>
-    <key>LSUIElement</key><true/>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>TypePulse 需要麦克风权限来录制语音，录音只在内存中，识别完即丢弃。</string>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>TypePulse 需要模拟粘贴快捷键，把识别结果写入当前输入框。</string>
-    <key>NSHighResolutionCapable</key><true/>
-</dict>
-</plist>
-PLIST
-
-cat > "$APP/Contents/MacOS/TypePulse" <<'SH'
-#!/bin/bash
-cd "$HOME/.voiceinput" || exit 1
-exec "$HOME/.voiceinput/venv/bin/python" "$HOME/.voiceinput/voice_input.py"
-SH
-chmod +x "$APP/Contents/MacOS/TypePulse"
-
-echo "② 本地签名..."
-codesign --force --deep --sign - "$APP" 2>/dev/null || true
-
-echo "③ 登记开机自启..."
-cat > "$PLIST" <<PLIST2
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>$LABEL</string>
+    <key>Label</key>
+    <string>$LABEL</string>
     <key>ProgramArguments</key>
-    <array><string>$APP/Contents/MacOS/TypePulse</string></array>
-    <key>WorkingDirectory</key><string>$BASE</string>
-    <key>RunAtLoad</key><true/>
-    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-    <key>ThrottleInterval</key><integer>10</integer>
-    <key>ProcessType</key><string>Interactive</string>
+    <array>
+        <string>$PY</string>
+        <string>$BASE/voice_input.py</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>$BASE</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict><key>SuccessfulExit</key><false/></dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>EnvironmentVariables</key>
+    <dict><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
 </dict>
 </plist>
-PLIST2
+PLIST_END
 
+echo "② 登记到 launchd..."
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+rm -f "$BASE/run.lock"
 launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || true
 
-echo "④ 打开授权面板..."
-open -R "$APP"
+echo "③ 打开授权面板..."
+open -R "$PY"
 open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 
 cat <<'TIP'
 
 ────────────────────────────────────────────
-还需要你手动点三下（系统规定，脚本代替不了）：
+还需要你手动点几下（系统规定，脚本代替不了）：
 
-1. 在弹出的「辅助功能」面板里点左下角 ＋
-   选中刚刚在 Finder 里高亮的 TypePulse，打开
-2. 左侧切到「输入监控」，同样点 ＋ 添加 TypePulse
-3. 左侧切到「麦克风」，确认 TypePulse 已勾选
+1. 「辅助功能」列表里点左下角 ＋
+   把 Finder 里刚高亮的那个 python 拖进去，开关打开
+2. 左侧切到「输入监控」，把同一个 python 再拖进去，开关打开
+3. 麦克风不用手动加 —— 第一次说话时系统会自己弹窗，点允许即可
 
-做完后回到终端按回车，我会重启一次服务验证。
+如果列表里已经有 python，直接把开关拨开就行，别重复添加。
 ────────────────────────────────────────────
 TIP
 
-read -r -p "授权完成后按回车继续..."
+read -r -p "授权完成后按回车，验证一次..."
 
 launchctl kickstart -k "gui/$(id -u)/$LABEL" 2>/dev/null || true
-sleep 4
-if pgrep -f "voice_input.py" >/dev/null; then
-    echo "✅ 已启动，且已登记为开机自启。以后重启电脑它会自己起来。"
+sleep 5
+
+if pgrep -f "voice_input.py" >/dev/null && ! tail -2 "$BASE/voiceinput.log" | grep -q "无法创建按键监听"; then
+    echo "✅ 成功：服务已在跑，且已登记为开机自启。"
+    echo "   以后重启电脑它会自己起来，不用再开这个脚本。"
 else
-    echo "⚠️ 进程没起来，检查权限是否给全，或看 $BASE/stderr.log"
+    echo "⚠️ 还没通。看一眼 $BASE/voiceinput.log 最新几行，"
+    echo "   如果写「无法创建按键监听」，说明 python 的权限还没打开。"
 fi
 read -r -p "按回车关闭"
