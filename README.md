@@ -1,77 +1,141 @@
-# VoiceInput for macOS · 按住说话，松手出字
+# TypePulse
 
-一个住在你 Mac 后台的语音输入工具。按一下快捷键说话，说完文字自动出现在光标处——而且是**整理过的文字**，不是那种带着"嗯、啊、那个"的原始转写。
+**按住说话，松手出字。** 一个常驻 macOS 的语音输入工具：你说人话，它给你能直接发出去的书面中文。
 
-不需要打开任何窗口，不需要切换 App，在任何输入框里都能用。
+![TypePulse 演示](docs/demo.gif)
 
-<p align="center">
-  <img src="docs/listening.png" width="220" alt="聆听中">
-  <img src="docs/thinking.png" width="220" alt="整理中">
-  <img src="docs/done.png" width="220" alt="已插入">
-</p>
+> 上面这段是真实录屏，没有剪辑加速：按下键 → 白条跟随音量跳动 → 灰条整理 → 绿色「已插入 79 字」，文字同时出现在文档里。
+
+---
+
+## 为什么叫 TypePulse
+
+`Type` 承接这一类工具的共同前缀（Typeless、Typefree、Typeflux 都是这么取名的），`Pulse` 是那排随着你说话上下跳动的声纹竖条——它就是这个工具唯一的界面，也是你唯一需要看的东西。
+
+"脉冲"还对应它真正的卖点：**你说完最后一句，1~2 秒内文字已经在光标处了**。
 
 ---
 
 ## 它解决什么问题
 
-系统自带的听写和大部分语音输入工具，转出来的是"你说了什么"，包括所有口癖、重复、说到一半的改口。
+系统听写和多数语音输入工具，转出来的是"你说了什么"，包括所有口癖、重复、说到一半又改口的半句。
 
-这个工具的定位是：**你说人话，它给你能直接发出去的书面话。**
+TypePulse 的定位是：**你说人话，它给你能直接发出去的书面话。**
 
-两种档位：
+它有两个档位，靠你按键的方式区分：
 
-| 档位 | 怎么触发 | 它做什么 |
+| 操作 | 档位 | 它做什么 |
 | --- | --- | --- |
-| 轻度整理 | 点一下开始，再点一下结束 | 只删语气词、重复、半截话，补标点改错字。**其余每个词原样保留**，不改写你的表达 |
-| 深度整理 | 按住不放，说完松手 | 重排结构、合并重复、按逻辑重新组织，可分段。只用你原话里的信息，不添加任何内容 |
+| **轻按**右 Command（按下即松，不到 0.5 秒）→ 说 → **再轻按一下**结束 | 轻度整理 | 只删语气词、重复、半截话，补标点改错字。**其余每个词原样保留**，不改写你的表达 |
+| **按住**右 Command 不放 → 说 → **松手**结束 | 深度整理 | 重排结构、合并重复、按逻辑重新组织，必要时分段。只用你原话里的信息，不添加任何内容 |
+
+一句话记：**点一下 = 帮我擦干净；按住了 = 帮我重新讲一遍。**
 
 ---
 
-## 它是怎么跑起来的
+## 五种状态
 
-整条链路是五步，全部在本地完成调度（只有音频和文字会经过 API）：
+浮窗就四种颜色，看颜色就知道现在能不能松手：
+
+| 状态 | 浮窗长什么样 | 意思 |
+| --- | --- | --- |
+| 聆听中·轻度 | 白条跟着你的音量跳，文案「聆听中 · 轻度 · 再按一下结束」 | 正在录，**再点一下**就结束 |
+| 聆听中·深度 | 白条跳动，文案「聆听中 · 深度整理 · 松手结束」 | 正在录，**松手**就结束 |
+| 整理中 | 灰条自己流动，文案「整理中…」 | 音频已发出，等识别和整理，**别再按** |
+| 已插入·绿 | 绿条满格，文案「已插入 79 字」 | 文字已经打进光标处，成了 |
+| 已复制·橙 | 橙条，文案「已复制 · 点输入框后 Cmd+V」 | 当前没地方接字，文字在剪贴板里，点开输入框按 Cmd+V |
+| 出错·红 | 红条，文案「没听清，再说一次」「没听到声音，检查麦克风」 | 出问题了，看具体文案 |
+
+<p>
+  <img src="docs/listening.png" width="200">
+  <img src="docs/thinking.png" width="200">
+  <img src="docs/done.png" width="200">
+</p>
+
+**为什么要有声纹而不是只放个提示音**：静音场景（开会、图书馆、深夜）听不见提示音，但一眼能看见条子在动，就知道自己说的话被收进去了。
+
+---
+
+## 它到底做了什么
+
+五步，只有音频和文字会离开你的电脑：
 
 ```
 右 Command 按下
    ↓
-① 监听按键        Quartz 事件监听，捕获右 Command 的按下/松开
+① 监听按键    Quartz 全局事件监听，只旁听这一个键的按下/松开，不抢占
    ↓
-② 录音            麦克风采集 16kHz 单声道，内存里存，不落盘
+② 录音       麦克风 16kHz 单声道，全程在内存里，不落盘
    ↓
-③ 语音识别        音频转 base64 发给阿里云 qwen3-asr-flash，拿回原始文字
+③ 语音识别    音频 base64 发给阿里云 qwen3-asr-flash，拿回原始文字
    ↓
-④ 文本整理        原始文字发给 DeepSeek，按轻度/深度提示词改写
+④ 文本整理    原始文字发给 DeepSeek，按轻度/深度两套提示词改写
    ↓
-⑤ 落字            写入剪贴板 → 模拟 Cmd+V 粘贴 → 校验是否真的进去了
+⑤ 落字       写剪贴板 → 模拟 Cmd+V → 回头验证是否真的进去了
 ```
 
-界面上那个会跳动的声纹浮窗，就是这五步的可视化：白条随音量起伏 = 正在录；灰条流动 = 正在识别整理；绿色 = 已插入；橙色 = 文字在剪贴板里等你 Cmd+V。
+实测耗时：识别 0.3–1.0 秒，整理 0.5–1.1 秒，松手到出字端到端 **1.2–1.9 秒**。
 
-**为什么快**：识别通常 0.3–1.0 秒，整理 0.5–1.1 秒，从松手到出字端到端 1.2–1.9 秒。用的是流式识别模型 + 非推理型对话模型（`deepseek-chat`，不是 `deepseek-flash` 那类会先"思考"再回答的模型，后者在这种短任务上反而慢 4 倍，还会因为推理占满 token 预算返回空结果）。
+**为什么这么快**：识别用流式 ASR 模型；整理用 `deepseek-chat` 而不是 `deepseek-flash` 那类推理模型——后者在这种短任务上要先"思考"再回答，实测慢 4 倍，还会因为推理吃光 token 预算返回空内容（这个 bug 我们踩过，`max_tokens` 也一并放宽到 4000）。
+
+### 关于"字不会白说"
+
+落字前它会判断当前能不能接字，分三条路：
+
+1. **前台是桌面 / 访达** —— 显然没地方写字，直接进剪贴板，显示橙色，你点开任意输入框 Cmd+V
+2. **焦点是标准文本框，粘完校验通过** —— 显示绿色，同时把你原来复制的内容还回剪贴板，不污染
+3. **焦点读不到**（豆包、部分 Electron 应用不开放无障碍树）—— 照常粘贴，显示绿色，但**剪贴板不还原**，万一忘了点输入框，Cmd+V 还能捞回来
+
+第 3 条是已知取舍：读不到光标就没法区分"有没有输入框"，只能乐观处理 + 剪贴板兜底，而不是每次都亮橙色吓你。
 
 ---
 
-## 环境要求
+## 平台支持
 
-- macOS（在 macOS 14 / 15 上测试）
-- Python 3.9 及以上（系统自带的 `python3` 就够）
-- 一把能联网的麦克风
-- 两个 API Key（下面讲怎么拿）
+### macOS ✅ 完整可用
+
+当前版本就是为 macOS 写的，在 macOS 14 / 15 上测试通过。右下角那个 `⌘` 是右 Command 键。
+
+### Windows ⚠️ 需要移植，仓库里带了一份参考实现
+
+**先说清楚：这份 macOS 代码不能直接在 Windows 上跑。** 它依赖四块 macOS 专有 API：
+
+| 能力 | macOS 用什么 | Windows 对应什么 |
+| --- | --- | --- |
+| 全局热键监听 | Quartz `CGEventTap` | `keyboard` 库 / `RegisterHotKey` |
+| 浮窗 | AppKit `NSPanel` | tkinter / PyQt |
+| 模拟粘贴 | `System Events keystroke "v" using command down` | `keyboard.send('ctrl+v')` |
+| 判断焦点是否可输入 | Accessibility API（AXUIElement） | UI Automation（`uiautomation`） |
+
+所以快捷键不是简单"把 Command 换成 Control"就能跑——**Windows 上整个壳要换掉**。
+
+不过底层三件事（录音、调 API、整理文本）是跨平台的。仓库里的 `windows/typepulse_win.py` 是一份可运行的参考实现：
+
+- 快捷键：**右 Ctrl**（对应 macOS 的右 Command）
+- 轻按/按住语义完全一致
+- 用的是同一套阿里云 + DeepSeek 接口，同一份 `config.json`
+- 浮窗用 tkinter，落字用剪贴板 + `ctrl+v`
+
+它属于**实验性实现，没有在 Windows 实机充分验证**，适合懂一点 Python 的人拿去跑通、改顺手。跑之前看 `windows/README.md`。
+
+### Linux ❌ 未支持
+
+`sounddevice` 能录，`xdotool` 能模拟粘贴，但热键和浮窗都要重写。没有现成实现，理论路径同上。
 
 ---
 
-## 安装
+## 安装（macOS）
 
-### 1. 拿到代码
+### 1. 拿代码
 
 ```bash
-git clone <本仓库地址> voice-input-mac
-cd voice-input-mac
+git clone https://github.com/siwei-new/typepulse.git
+cd typepulse
 ```
 
 ### 2. 建立工作目录
 
-程序默认在 `~/.voiceinput/` 下读配置、写日志，先把这个目录建好：
+程序固定从 `~/.voiceinput/` 读配置、写日志：
 
 ```bash
 mkdir -p ~/.voiceinput
@@ -88,16 +152,64 @@ python3 -m venv venv
 ./venv/bin/pip install -r <仓库路径>/requirements.txt
 ```
 
-`pyobjc` 系列包编译时需要 Xcode Command Line Tools，没有的话先跑 `xcode-select --install`。
+`pyobjc` 系列需要 Xcode Command Line Tools，没有就先跑 `xcode-select --install`。
 
-### 4. 填 Key
+### 4. 填 Key（见下一节）
 
-编辑 `~/.voiceinput/config.json`：
+### 5. 给权限
+
+打开「系统设置 → 隐私与安全性」，给**运行它的终端 / python3** 放行三项：
+
+| 权限 | 作用 |
+| --- | --- |
+| 辅助功能 | 监听按键 + 模拟 Cmd+V |
+| 输入监控 | 捕获全局快捷键 |
+| 麦克风 | 录音 |
+
+改完要退出重开终端，权限才生效。
+
+### 6. 启动
+
+双击 `启动语音输入.command`，或：
+
+```bash
+cd ~/.voiceinput && ./venv/bin/python voice_input.py
+```
+
+日志里出现「服务启动」就可以按右 Command 了。日志在 `~/.voiceinput/voiceinput.log`。
+
+---
+
+## 配置大模型
+
+只需要两个 API Key，都填在 `~/.voiceinput/config.json` 里。
+
+### ① 阿里云百炼 · 语音识别（必需）
+
+用来"把声音变成字"。
+
+1. 打开 <https://bailian.console.aliyun.com/>
+2. 右上角「API-KEY」→ 创建我的 API-KEY
+3. 复制，填到 `aliyun_key`
+4. 确认你的账号已开通百炼服务，且模型列表里有 `qwen3-asr-flash`
+
+计费：按音频时长计费，正常聊天强度一个月几块钱。
+
+### ② DeepSeek · 文本整理（必需）
+
+用来"把字变顺"。
+
+1. 打开 <https://platform.deepseek.com/api_keys>
+2. 「API keys」→ 创建
+3. 复制，填到 `deepseek_key`
+4. 模型用 `deepseek-chat`，填在 `deepseek_model`
+
+### 配置示例
 
 ```json
 {
-  "aliyun_key": "你的阿里云百炼 API Key",
-  "deepseek_key": "你的 DeepSeek API Key",
+  "aliyun_key": "sk-xxxxxxxxxxxxxxxx",
+  "deepseek_key": "sk-xxxxxxxxxxxxxxxx",
   "deepseek_model": "deepseek-chat",
   "hotkey_keycode": 54,
   "hotkey_name": "右 Command",
@@ -105,167 +217,94 @@ python3 -m venv venv
 }
 ```
 
-### 5. 给权限
+### 想换模型？
 
-第一次运行会被系统拦，需要手动放行三项。打开「系统设置 → 隐私与安全性」：
+代码里三处，都标了名字：
 
-| 权限 | 给谁 | 为什么 |
+| 想改什么 | 改哪个函数 / 变量 | 怎么改 |
 | --- | --- | --- |
-| 辅助功能 | 运行它的终端，或 `python3` | 监听按键 + 模拟 Cmd+V |
-| 输入监控 | 同上 | 捕获全局快捷键 |
-| 麦克风 | 同上 | 录音 |
-
-改完权限要**退出重开**运行它的终端，权限才生效。
-
-### 6. 启动
-
-```bash
-cd ~/.voiceinput && ./venv/bin/python voice_input.py
-```
-
-看到日志里出现「服务启动」，就可以按右 Command 试了。
-
-也可以直接用仓库里的 `启动语音输入.command`（双击运行，会自动结束旧进程再起新的）。
-
----
-
-## 需要配哪些 API
-
-两个，都是按量计费，正常个人使用每月成本在几块钱量级。
-
-### ① 阿里云百炼 · 语音识别（必需）
-
-- 地址：<https://bailian.console.aliyun.com/>
-- 路径：控制台右上角「API-KEY」→ 创建我的 API-KEY
-- 用到的模型：`qwen3-asr-flash`
-- 填到：`aliyun_key`
-
-> 注意要开通「百炼大模型服务」并确认 `qwen3-asr-flash` 在你的模型列表里可用，否则接口会返回权限错误。
-
-### ② DeepSeek · 文本整理（必需）
-
-- 地址：<https://platform.deepseek.com/api_keys>
-- 路径：登录后「API keys」→ 创建
-- 用到的模型：`deepseek-chat`
-- 填到：`deepseek_key`
-
-### 想换成别家的模型？
-
-`voice_input.py` 里有三处可以直接换：
-
-- `asr()` —— 识别接口。只要对方接受 base64 音频、返回纯文本，改 URL、headers、请求体三处即可
-- `polish()` —— 整理接口。用的是 OpenAI 兼容格式（`/v1/chat/completions`），把 URL 和 `cfg["deepseek_model"]` 换成任何兼容服务（Moonshot、智谱、本地 Ollama 都行）
-- `SYS_LIGHT` / `SYS_DEEP` —— 两个档位的提示词。想让它只做转写不改写，把 `SYS_LIGHT` 简化成"只加标点"即可
-
----
-
-## 怎么用
-
-**轻度整理**：点一下右 Command（按下立刻松开），浮窗出现开始录；说完再点一下，松手出字。
-
-**深度整理**：按住右 Command 不放，说完整段话再松手。按住超过 0.5 秒就自动切到深度模式，浮窗文案会变成「深度整理 · 松手结束」。
-
-**中断**：录音最长 180 秒自动停。
-
-浮窗的四种状态：
-
-| 颜色 | 文案 | 含义 |
-| --- | --- | --- |
-| 白色跳动 | 聆听中 · 再按一下结束 | 正在录，竖条跟着你的音量动 |
-| 灰色流动 | 整理中… | 音频已发出，等识别和整理结果 |
-| 绿色 | 已插入 42 字 | 文字已经打进光标处 |
-| 橙色 | 已复制 · 点输入框后 Cmd+V | 当前没有可输入的输入框，文字留在剪贴板 |
-| 红色 | 没听清，再说一次 / 没听到声音，检查麦克风 | 出错了，看具体文案 |
-
-### 关于"落字"这件事
-
-工具会尽量保证**你说的字不会白说**。落字前它会看一眼当前焦点在哪个元素上：
-
-1. **前台是桌面/访达** —— 显然没地方接字，直接把文字放进剪贴板，显示橙色，你点开任意输入框按 Cmd+V 就行
-2. **焦点是标准文本框，且粘贴后校验通过** —— 显示绿色，同时把剪贴板还原成你原来复制的内容，不污染你的剪贴板
-3. **焦点读不到**（豆包、部分 Electron 应用不开放无障碍树）—— 照常粘贴，显示绿色，但**剪贴板里保留一份文字**。万一你忘了点输入框，按 Cmd+V 还能捞回来
-
-第 3 种是已知的取舍：读不到焦点就没法区分"有输入框"和"没输入框"，只能选择乐观处理 + 剪贴板兜底，而不是每次都吓你一跳报橙色。
+| 换识别服务 | `asr()` | 换 URL、headers、请求体。要求：接受 base64 音频，返回纯文本 |
+| 换整理模型 | `polish()` + `deepseek_model` | 接口是 OpenAI 兼容格式，换 base_url 即可接 Moonshot、智谱、本地 Ollama |
+| 改整理风格 | `SYS_LIGHT` / `SYS_DEEP` | 两个提示词常量。想只转写不改写，把 `SYS_LIGHT` 简化成"只加标点" |
 
 ---
 
 ## 换快捷键
 
-改 `config.json` 的 `hotkey_keycode`，同时改代码里的 `FLAGMAP`（键码 → 修饰键掩码）：
+改 `config.json` 的 `hotkey_keycode`，**同时**改代码里的 `FLAGMAP`：
 
 ```python
-FLAGMAP = {54: Quartz.kCGEventFlagMaskCommand}   # 54 = 右 Command
+KEYMAP  = {HOTKEY: "cmd"}                        # 会自动跟着 config 走
+FLAGMAP = {54: Quartz.kCGEventFlagMaskCommand}   # 这个要手改
 ```
 
-常见键码：
-
-| 键 | keycode | FLAGMAP 值 |
+| 键 | keycode | FLAGMAP |
 | --- | --- | --- |
 | 右 Command | 54 | `kCGEventFlagMaskCommand` |
 | 右 Option | 61 | `kCGEventFlagMaskAlternate` |
 | 右 Control | 62 | `kCGEventFlagMaskControl` |
 | 右 Shift | 60 | `kCGEventFlagMaskShift` |
 
-不要把左 Command 设成热键，会和系统快捷键打架。微信里右 Option 是它自己的语音快捷键，会冲突，所以默认用右 Command。
+别用左 Command，会和系统快捷键打架。微信把右 Option 占了当自己的语音键，所以默认避开它。
+
+Windows 版改的是 `windows/typepulse_win.py` 顶部的 `HOTKEY = "right ctrl"`，换成 `"right alt"`、`"f9"` 都行。
 
 ---
 
-## 配置项说明
+## 配置项
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `aliyun_key` | 无 | 阿里云百炼 API Key，必填 |
-| `deepseek_key` | 无 | DeepSeek API Key，必填 |
-| `deepseek_model` | `deepseek-chat` | 整理用的模型，别用推理型（见上文"为什么快"） |
-| `hotkey_keycode` | `54` | 触发热键的键码 |
-| `hotkey_name` | `右 Command` | 仅用于日志和提示文案 |
-| `sound` | `true` | 是否播放提示音。开会、图书馆这类场景设成 `false`，只看浮窗 |
+| `aliyun_key` | 无 | 阿里云百炼 Key，必填 |
+| `deepseek_key` | 无 | DeepSeek Key，必填 |
+| `deepseek_model` | `deepseek-chat` | 整理模型，别用推理型 |
+| `hotkey_keycode` | `54` | 触发热键键码（54 = 右 Command） |
+| `hotkey_name` | `右 Command` | 只用于日志和提示文案 |
+| `sound` | `true` | 提示音开关。静音场景设 `false`，只看浮窗 |
 
-`提示音开关.command` 可以一键切换 `sound` 并重启服务。
+双击 `提示音开关.command` 可以一键切换 `sound` 并自动重启。
 
 ---
 
 ## 开机自启
-
-仓库里的 `启动语音输入.command` 只是手动启动。想开机自动跑，用 launchd：
 
 ```bash
 cp com.ane.voiceinput.plist ~/Library/LaunchAgents/
 launchctl load ~/Library/LaunchAgents/com.ane.voiceinput.plist
 ```
 
-plist 里的路径要改成你自己的用户名。这一步会触发系统授权弹窗，需要本人在场点一下「允许」。
+plist 里的路径要改成你自己的用户名。这一步会弹系统授权窗，需要本人点「允许」。
 
 ---
 
 ## 常见问题
 
 **按了没反应？**
-看 `~/.voiceinput/voiceinput.log`。如果日志里是「无法创建按键监听，请检查输入监控权限」，就是权限没给全，去系统设置里补上再重启。
+看 `~/.voiceinput/voiceinput.log`。如果写着「无法创建按键监听，请检查输入监控权限」，去系统设置补权限再重启。
 
-**文字进了剪贴板但没进输入框？**
-说明焦点不在可编辑区域。点一下输入框，Cmd+V。
+**文字在剪贴板里，没进输入框？**
+焦点不在可编辑区域。点一下输入框，Cmd+V。
 
-**提示"只听到语气词，再说一次"？**
-程序判断识别结果去掉语气词后不足 2 个字，会主动丢弃，避免往你的文档里插一堆"嗯嗯好的"。
+**提示「只听到语气词，再说一次」？**
+识别结果去掉语气词后不足 2 个字，主动丢弃，避免往文档里插一堆"嗯嗯好的"。
 
-**说很长的段落，最后几个字丢了？**
-录音有静音裁剪（开头和结尾的空白会被切掉）。如果确实丢字，把 `process()` 里的增益和裁剪阈值调保守一点。
+**说长段落最后几个字丢了？**
+录音有首尾静音裁剪。确实丢字就把 `process()` 里的增益和裁剪阈值调保守。
 
-**在微信里冲突？**
-微信把右 Option 占为自己的语音快捷键。改工具的热键，别去改微信。
+**在豆包里显示绿色但输入框没字？**
+豆包不开放无障碍树，读不到光标。按 Cmd+V，文字一直在剪贴板里。
 
-**日志在哪？**
-`~/.voiceinput/voiceinput.log`，每次录音都会记：模式、时长、识别原文、整理耗时与结果、粘贴前的焦点状态、总耗时。排查问题先看它。
+**说很快的一句话，被当成"深度整理"了？**
+按住超过 0.5 秒就升级深度。想改这个阈值，调 `HOLD_DEEP`。
 
 ---
 
-## 隐私说明
+## 隐私
 
-- 音频**不落盘**，只存在内存里，转成 base64 后直接发给阿里云做识别，识别完就丢
-- 识别出来的文字会发给 DeepSeek 做整理
-- 除此之外没有任何上报、统计、账号体系
-- API Key 只存在本地 `~/.voiceinput/config.json`（建议 `chmod 600`），不会写进日志
+- 音频**不落盘**，只在内存里，base64 后直发阿里云，识别完即丢
+- 识别出的文字会发给 DeepSeek 做整理
+- 没有任何账号体系、埋点、统计
+- Key 只存在本地 `config.json`（建议 `chmod 600`），不写日志、不进仓库
 
 ---
 
@@ -273,23 +312,28 @@ plist 里的路径要改成你自己的用户名。这一步会触发系统授�
 
 ```
 .
-├── voice_input.py              # 主程序，单文件
+├── voice_input.py              # macOS 主程序，单文件
 ├── config.example.json         # 配置模板
 ├── requirements.txt
-├── 启动语音输入.command         # 双击启动 / 重启
-├── 提示音开关.command           # 一键开关提示音
+├── 启动语音输入.command
+├── 提示音开关.command
 ├── com.ane.voiceinput.plist    # 开机自启模板
-└── docs/                       # 浮窗截图
+├── docs/                       # 演示动图与状态截图
+└── windows/
+    ├── typepulse_win.py        # Windows 参考实现（实验性）
+    ├── requirements.txt
+    └── README.md
 ```
 
 ---
 
 ## 已知限制
 
-- 只支持 macOS。Windows 和 Linux 需要换掉按键监听、浮窗和落字三块
-- 豆包、部分 Electron 应用不开放无障碍树，无法判断焦点是否在输入框，只能靠剪贴板兜底（见上文）
-- 不做流式边说边出字，是"说完出整段"。流式需要长连接，稳定性会下降
+- macOS 版与 Windows 版是两套壳，共用一个思路和一套 API
+- 豆包等不开放无障碍树的应用，无法识别"忘了点输入框"，只能剪贴板兜底
+- 不做流式边说边出字，是"说完出整段"——流式要长连接，稳定性会掉
 - 单实例运行，第二次启动会被 `run.lock` 挡住
+- 只对中文调过提示词，英文需要自己改 `SYS_LIGHT` / `SYS_DEEP`
 
 ---
 

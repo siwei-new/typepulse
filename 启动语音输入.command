@@ -6,4 +6,4 @@ sleep 1
 rm -f run.lock
 nohup "$HOME/.voiceinput/venv/bin/python" "$HOME/.voiceinput/voice_input.py" >/dev/null 2>&1 &
 sleep 2
-osascript -e 'display notification "右 Command：点一下开始、再点一下结束=轻度；按住说话松手=深度" with title "语音输入已就绪"'
+osascript -e 'display notification "右 Command：点一下开始、再点一下结束=轻度；按住说话松手=深度" with title "TypePulse 已就绪"'

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 语音输入：右 Command 单键双档（点一下=轻度整理，按住说话=深度整理），带声纹浮窗
+# TypePulse for macOS —— 右 Command 单键双档（点一下=轻度整理，按住说话=深度整理），带声纹浮窗
 import base64, fcntl, io, json, math, os, queue, re, subprocess, sys, threading, time, wave
 import numpy as np
 import requests
