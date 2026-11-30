@@ -51,6 +51,7 @@ rm -rf build dist TypePulse.spec
     --hidden-import AppKit \
     --hidden-import ApplicationServices \
     --hidden-import sounddevice \
+    --hidden-import PyObjCTools \
     "$BASE/voice_input.py" >/dev/null 2>&1
 
 PB=/usr/libexec/PlistBuddy
@@ -80,6 +81,8 @@ cat > "$PLIST" <<PLIST_END
     <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
     <key>ThrottleInterval</key><integer>10</integer>
     <key>ProcessType</key><string>Interactive</string>
+    <key>StandardOutPath</key><string>$BASE/stdout.log</string>
+    <key>StandardErrorPath</key><string>$BASE/stderr.log</string>
 </dict>
 </plist>
 PLIST_END
@@ -98,9 +101,8 @@ cat <<'TIP'
 ──────────────────────────────────────────────
 还差最后一步，需要你手动点（系统规定）：
 
-  1. 辅助功能：点左下角 ＋，把 Finder 里高亮的 TypePulse 拖进去，开关打开
-  2. 输入监控：左侧切过去，同样把 TypePulse 拖进去，开关打开
-  3. 麦克风：不用加，第一次说话时会自己弹窗
+  辅助功能：点左下角 ＋ 号，选 Finder 里高亮的 TypePulse，然后把开关打开
+  （只需要这一项，不用管"输入监控"；麦克风会在第一次说话时自己弹窗）
 
 ──────────────────────────────────────────────
 TIP
@@ -109,15 +111,15 @@ read -r -p "  授权完成后按回车，我验证一下..."
 launchctl kickstart -k "gui/$(id -u)/$LABEL" 2>/dev/null || true
 sleep 5
 if pgrep -f "TypePulse.app/Contents/MacOS" >/dev/null && \
-   ! tail -3 "$BASE/voiceinput.log" | grep -q "无法创建按键监听"; then
+   grep -q "辅助功能授权=True" <(tail -12 "$BASE/voiceinput.log"); then
     echo
     echo "✅ 安装完成，服务已在跑，并会在每次开机时自动启动。"
     echo "   下一步：双击「设置 API Key.command」填入两个 Key，就能用了。"
 else
     echo
-    echo "⚠️ 服务没起来，多半是授权没点全。"
-    echo "   看 $BASE/voiceinput.log 最新几行，"
-    echo "   写「无法创建按键监听」就是辅助功能/输入监控没打开。"
+    echo "⚠️ 还没拿到权限，多半是辅助功能开关没打开。"
+    echo "   去 系统设置 → 隐私与安全性 → 辅助功能，把 TypePulse 打开，"
+    echo "   等两秒就会自己生效；还不行就看 $BASE/voiceinput.log 最新几行。"
 fi
 echo
 read -r -p "按回车关闭窗口"
