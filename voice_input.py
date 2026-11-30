@@ -6,6 +6,7 @@ import requests
 import sounddevice as sd
 import Quartz
 import objc
+from PyObjCTools import AppHelper
 from ApplicationServices import (AXUIElementCreateSystemWide, AXUIElementCreateApplication,
                                 AXUIElementCopyAttributeValue, AXUIElementSetAttributeValue,
                                 kAXFocusedUIElementAttribute, kAXRoleAttribute, AXIsProcessTrusted,
@@ -297,12 +298,24 @@ class Recorder:
                 except Exception:
                     pass
 
-        self.stream = sd.InputStream(samplerate=SR, channels=1, dtype="int16",
-                                     callback=cb, blocksize=1024)
-        self.stream.start()
+        try:
+            self.stream = sd.InputStream(samplerate=SR, channels=1, dtype="int16",
+                                         callback=cb, blocksize=1024)
+            self.stream.start()
+        except Exception as e:
+            log("打开麦克风失败 " + repr(e))
+            self.active = False
+            try:
+                if self.stream:
+                    self.stream.close()
+            except Exception:
+                pass
+            self.stream = None
+            return False
         self.guard = threading.Timer(180, self._auto_stop)
         self.guard.daemon = True
         self.guard.start()
+        return True
 
     def _auto_stop(self):
         if self.active:
@@ -471,6 +484,54 @@ def text_focus_state():
     return focus_info()[0]
 
 
+def run_applescript(source):
+    """在 App 进程里跑 AppleScript：这样"自动化"权限算在 TypePulse 头上，
+    改成子进程调 osascript 会被系统当成平台二进制直接拒掉。"""
+    try:
+        from AppKit import NSAppleScript
+        sc = NSAppleScript.alloc().initWithSource_(source)
+        out, err = sc.executeAndReturnError_(None)
+        if err:
+            return False, dict(err)
+        return True, (out.stringValue() if out is not None else None)
+    except Exception as e:
+        return False, repr(e)
+
+
+def auto_ok():
+    ok, _ = run_applescript('tell application "System Events" to get name of first process')
+    return ok
+
+
+def send_paste():
+    """发一次 ⌘V。先走 osascript 子进程（最稳），不行再用 App 内 AppleScript。"""
+    try:
+        r = subprocess.run(
+            ["osascript", "-e",
+             'tell application "System Events" to keystroke "v" using command down'],
+            capture_output=True, timeout=5)
+        if r.returncode == 0:
+            return True
+        log("osascript 粘贴失败 rc=%s %s" % (r.returncode, r.stderr[:100]))
+    except Exception as e:
+        log("osascript 异常 " + repr(e))
+    ok, info = run_applescript(
+        'tell application "System Events" to keystroke "v" using command down')
+    if not ok:
+        log("App 内 AppleScript 粘贴被拒 " + str(info)[:120])
+    return ok
+
+
+def set_clip(text):
+    try:
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=3)
+        back = subprocess.run(["pbpaste"], capture_output=True, timeout=3).stdout
+        return back.decode("utf-8", "ignore").strip() == text.strip()
+    except Exception as e:
+        log("剪贴板异常 " + repr(e))
+        return False
+
+
 def paste(text):
     """往光标处送字。返回：
     ok   = 确认已经插进去了（绿色）
@@ -481,17 +542,21 @@ def paste(text):
     log("粘贴前焦点=%r role=%s 前台桌面=%s" % (st, role, front_is_desktop()))
 
     if front_is_desktop() or not st:
-        subprocess.run(["pbcopy"], input=text.encode("utf-8"))
+        if not set_clip(text):
+            log("写剪贴板失败")
+            return "err"
         log("没有可落字的输入框，文字留在剪贴板")
         return "clip"
 
     old = subprocess.run(["pbpaste"], capture_output=True).stdout
     before = ax_text(el)
-    subprocess.run(["pbcopy"], input=text.encode("utf-8"))
-    time.sleep(0.05)
-    subprocess.run(["osascript", "-e",
-                    'tell application "System Events" to keystroke "v" using command down'],
-                   capture_output=True)
+    if not set_clip(text):
+        log("写剪贴板失败")
+        return "err"
+    time.sleep(0.04)
+    if not send_paste():
+        log("模拟 ⌘V 失败，剪贴板保留")
+        return "clip"
     time.sleep(0.3)
 
     # 回读校验：只看焦点元素里有没有刚送进去的那段字
@@ -564,7 +629,9 @@ def process(audio, mode="light"):
         log("整理[%s] %.2fs: %s" % (use_mode, t2 - t1, out[:100]))
         res = paste(out)
         play("Glass")
-        if res == "clip":
+        if res == "err":
+            set_phase("err", 3.0, "剪贴板没写进去，去菜单栏看权限")
+        elif res == "clip":
             set_phase("ok", 4.5, "已复制 · 点输入框按 ⌘V 粘贴", tone="warn")
         else:
             set_phase("ok", 1.2, "已插入 %d 字" % len(out))
@@ -579,7 +646,20 @@ def process(audio, mode="light"):
 
 
 def start_record():
-    rec.start()
+    if not mic_ok():
+        if mic_asked():
+            set_phase("err", 2.6, "麦克风没开：菜单栏 → 权限设置")
+            log("麦克风未授权（已拒绝过），提示去系统设置")
+        else:
+            request_mic()
+            set_phase("err", 2.6, "请允许 TypePulse 使用麦克风")
+            log("麦克风未授权，已弹系统请求")
+        play("Basso")
+        return
+    if not rec.start():
+        set_phase("err", 2.6, "麦克风打不开：菜单栏 → 权限设置")
+        play("Basso")
+        return
     state["recording"] = True
     state["clicks"] = 0
     UI["shown"] = False
@@ -745,19 +825,70 @@ def install_monitor():
         log("挂监听失败 " + repr(e))
 
 
-def set_perm_item(ok):
-    """菜单里的权限状态行，点一下就能跳到系统设置。"""
+def mic_ok():
+    """麦克风授权状态：0 未决 1 拒绝 2 允许(受家长控制) 3 已授权。"""
+    try:
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+        st = AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeAudio)
+        return int(st) == 3
+    except Exception as e:
+        log("读麦克风权限失败 " + repr(e))
+        return True
+
+
+def mic_asked():
+    try:
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+        return int(AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeAudio)) != 0
+    except Exception:
+        return True
+
+
+def request_mic():
+    """主动请求麦克风授权，系统会弹「想访问麦克风」。"""
+    try:
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+        def cb(granted):
+            log("麦克风授权结果 %s" % bool(granted))
+            try:
+                AppHelper.callAfter(lambda: update_perm_window())
+            except Exception:
+                pass
+        AVCaptureDevice.requestAccessForMediaType_completionHandler_(AVMediaTypeAudio, cb)
+        log("已请求麦克风权限")
+        return True
+    except Exception as e:
+        log("请求麦克风失败 " + repr(e))
+        return False
+
+
+def open_mic_pane():
+    try:
+        subprocess.Popen(["open",
+                          "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"])
+    except Exception:
+        pass
+
+
+def set_perm_item(ok=None):
+    """菜单里的权限状态行：一眼看出还缺什么，点一下打开权限窗口。"""
     item = STATUS.get("perm_item")
-    if item is not None:
+    if item is None:
+        return
+    try:
         try:
-            if ok:
-                item.setTitle_("辅助功能权限：已授权 ✓")
-                item.setEnabled_(False)
-            else:
-                item.setTitle_("辅助功能权限：未授权，点这里去开 →")
-                item.setEnabled_(True)
+            a = bool(AXIsProcessTrusted())
         except Exception:
-            pass
+            a = True
+        m = mic_ok()
+        missing = (0 if a else 1) + (0 if m else 1)
+        if missing == 0:
+            item.setTitle_("权限：已齐全 ✓")
+        else:
+            item.setTitle_("权限：还差 %d 项，点这里处理 →" % missing)
+        item.setEnabled_(True)
+    except Exception:
+        pass
 
 
 def perm_watch():
@@ -790,6 +921,7 @@ def perm_watch():
                     except Exception as e:
                         log("请求辅助功能失败 " + repr(e))
                     open_privacy_pane()
+        AppHelper.callAfter(set_perm_item)
         time.sleep(2)
 
 
@@ -863,10 +995,9 @@ def build_status_item():
         menu.addItem_(st)
 
         pm = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "辅助功能权限：已授权 ✓" if perm_ok() else "辅助功能权限：未授权，点这里去开 →",
-            "openAccessibility:", "")
+            "权限：点这里检查 →", "openPermWindow:", "")
         pm.setTarget_(h)
-        pm.setEnabled_(False if perm_ok() else True)
+        pm.setEnabled_(True)
         menu.addItem_(pm)
 
         menu.addItem_(NSMenuItem.separatorItem())
@@ -909,12 +1040,34 @@ def build_status_item():
         log("菜单栏创建失败 " + repr(e))
 
 
-PERMWIN = {"panel": None, "title": None, "status": None, "btn": None, "handler": None, "timer": None}
+PERMWIN = {"panel": None, "title": None, "handler": None, "timer": None, "tick": 0,
+           "perm_status": None, "perm_btn": None,
+           "mic_status": None, "mic_btn": None,
+           "auto_status": None, "auto_btn": None,
+           "auto_cache": None, "mic_cache": None}
 
 
 class PermWinHandler(NSObject):
     def openPerm_(self, sender):
         open_privacy_pane()
+
+    def openMic_(self, sender):
+        # 先请求一次，让系统把 TypePulse 记进麦克风列表
+        if not mic_ok():
+            request_mic()
+        open_mic_pane()
+
+    def openAuto_(self, sender):
+        # 先触发一次 Apple Event，让系统把 TypePulse 记进「自动化」列表
+        try:
+            auto_ok()
+        except Exception:
+            pass
+        try:
+            subprocess.Popen(["open",
+                              "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"])
+        except Exception:
+            pass
 
     def closeWin_(self, sender):
         try:
@@ -926,20 +1079,36 @@ class PermWinHandler(NSObject):
         update_perm_window()
 
 
+def _set_row(prefix, ok):
+    st = PERMWIN.get(prefix + "_status")
+    btn = PERMWIN.get(prefix + "_btn")
+    if st is not None:
+        if ok:
+            st.setStringValue_("已授权 ✓")
+            st.setTextColor_(NSColor.systemGreenColor())
+        else:
+            st.setStringValue_("未授权")
+            st.setTextColor_(NSColor.systemOrangeColor())
+    if btn is not None:
+        btn.setHidden_(bool(ok))
+
+
 def update_perm_window():
     try:
         ok = perm_ok()
+        PERMWIN["tick"] += 1
+        if PERMWIN.get("auto_cache") is None or PERMWIN["tick"] % 4 == 1:
+            PERMWIN["auto_cache"] = auto_ok()
+            PERMWIN["mic_cache"] = mic_ok()
+        aok = bool(PERMWIN.get("auto_cache"))
+        mok = bool(PERMWIN.get("mic_cache"))
+        _set_row("perm", ok)
+        _set_row("mic", mok)
+        _set_row("auto", aok)
         if PERMWIN.get("title") is not None:
-            PERMWIN["title"].setStringValue_("权限已齐全" if ok else "还差 1 项权限")
-        if PERMWIN.get("status") is not None:
-            if ok:
-                PERMWIN["status"].setStringValue_("已授权 ✓")
-                PERMWIN["status"].setTextColor_(NSColor.systemGreenColor())
-            else:
-                PERMWIN["status"].setStringValue_("未授权")
-                PERMWIN["status"].setTextColor_(NSColor.systemOrangeColor())
-        if PERMWIN.get("btn") is not None:
-            PERMWIN["btn"].setHidden_(bool(ok))
+            missing = (0 if ok else 1) + (0 if mok else 1) + (0 if aok else 1)
+            PERMWIN["title"].setStringValue_(
+                "权限已齐全 · 可以直接用了" if missing == 0 else "还差 %d 项权限" % missing)
     except Exception as e:
         log("刷新权限窗口失败 " + repr(e))
 
@@ -947,9 +1116,9 @@ def update_perm_window():
 def build_perm_window():
     from AppKit import (NSPanel, NSWindowStyleMaskTitled, NSWindowStyleMaskClosable,
                         NSBackingStoreBuffered, NSMakeRect, NSTextField, NSFont, NSColor,
-                        NSButton, NSBezelStyleRounded, NSTimer, NSApplication)
+                        NSButton, NSBezelStyleRounded, NSTimer)
     panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-        NSMakeRect(0, 0, 380, 200),
+        NSMakeRect(0, 0, 380, 356),
         NSWindowStyleMaskTitled | NSWindowStyleMaskClosable,
         NSBackingStoreBuffered, False)
     panel.setTitle_("TypePulse 权限")
@@ -970,25 +1139,49 @@ def build_perm_window():
         cv.addSubview_(f)
         return f
 
-    t = label(20, 158, 240, 22, "还差 1 项权限", 16, True)
-    label(20, 138, 340, 16, "只这一项。开了就能在任何输入框里说话。", 11, gray=True)
-    label(20, 106, 160, 18, "辅助功能", 13, True)
-    label(20, 88, 300, 16, "读取光标位置，把文字送进输入框", 11, gray=True)
+    t = label(20, 316, 300, 22, "还差 3 项权限", 16, True)
+    label(20, 294, 345, 16, "三项都开了，按右 Command 说话才能直接落字。", 11, gray=True)
 
-    st = label(250, 106, 110, 18, "未授权", 12)
-    st.setAlignment_(2)  # 右对齐
+    # 行 1：辅助功能
+    label(20, 254, 200, 18, "辅助功能", 13, True)
+    label(20, 236, 220, 16, "读光标位置，判断该往哪儿写字", 11, gray=True)
+    ps = label(248, 254, 112, 18, "未授权", 12)
+    ps.setAlignment_(2)
+
+    # 行 2：麦克风
+    label(20, 194, 200, 18, "麦克风", 13, True)
+    label(20, 176, 220, 16, "录下你说的话", 11, gray=True)
+    ms = label(248, 194, 112, 18, "未授权", 12)
+    ms.setAlignment_(2)
+
+    # 行 3：自动化
+    label(20, 134, 200, 18, "自动化", 13, True)
+    label(20, 116, 220, 16, "模拟按 ⌘V，把文字粘进输入框", 11, gray=True)
+    ats = label(248, 134, 112, 18, "未授权", 12)
+    ats.setAlignment_(2)
 
     h = PermWinHandler.alloc().init()
-    btn = NSButton.alloc().initWithFrame_(NSMakeRect(250, 44, 110, 30))
-    btn.setTitle_("去开启…")
-    btn.setBezelStyle_(NSBezelStyleRounded)
-    btn.setTarget_(h)
-    btn.setAction_("openPerm:")
-    cv.addSubview_(btn)
 
-    label(20, 16, 340, 16, "开启后 2 秒内自动生效，不用重启。", 10, gray=True)
+    def mkbtn(y, action):
+        b = NSButton.alloc().initWithFrame_(NSMakeRect(248, y, 112, 28))
+        b.setTitle_("去开启…")
+        b.setBezelStyle_(NSBezelStyleRounded)
+        b.setTarget_(h)
+        b.setAction_(action)
+        cv.addSubview_(b)
+        return b
 
-    PERMWIN.update({"panel": panel, "title": t, "status": st, "btn": btn, "handler": h})
+    pb = mkbtn(238, "openPerm:")
+    mb = mkbtn(178, "openMic:")
+    ab = mkbtn(118, "openAuto:")
+
+    label(20, 84, 345, 16, "开完 1–2 秒自动变绿，不用重启 App。", 10, gray=True)
+    label(20, 62, 345, 16, "绿色 ✓ 表示系统已确认，可以关掉这个窗口。", 10, gray=True)
+
+    PERMWIN.update({"panel": panel, "title": t, "handler": h,
+                    "perm_status": ps, "perm_btn": pb,
+                    "mic_status": ms, "mic_btn": mb,
+                    "auto_status": ats, "auto_btn": ab})
     PERMWIN["timer"] = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
         1.0, h, "refresh:", None, True)
 
@@ -1019,8 +1212,13 @@ def setup_config_dialog(first_time=None):
 
         alert = NSAlert.alloc().init()
         ok_perm = perm_ok()
-        perm_line = ("辅助功能权限：已授权 ✓" if ok_perm
-                     else "辅助功能权限：未授权 ⚠️  不开启就插不进任何输入框")
+        ok_mic = mic_ok()
+        perm_line = ("权限状态\n"
+                     + ("辅助功能：已授权 ✓\n" if ok_perm
+                        else "辅助功能：未授权 ⚠️  不开就插不进任何输入框\n")
+                     + ("麦克风：已授权 ✓" if ok_mic
+                        else "麦克风：未授权 ⚠️  不开就录不到声音")
+                     + "\n（菜单栏图标 →「权限设置…」可逐项点开）")
         alert.setMessageText_("TypePulse 首次设置" if first_time else "TypePulse 设置")
         if first_time:
             alert.setInformativeText_(
@@ -1115,6 +1313,10 @@ def main():
     if not cfg.get("aliyun_key") or not cfg.get("deepseek_key"):
         setup_config_dialog(True)
     install_monitor()
+    if not mic_ok() and not mic_asked():
+        threading.Timer(1.2, request_mic).start()
+    if os.environ.get("TP_SHOW_PERM"):
+        threading.Timer(1.6, lambda: AppHelper.callAfter(show_perm_window)).start()
     threading.Thread(target=perm_watch, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
     log("服务启动：右Command 点一下=轻度，按住=深度，声纹浮窗已就绪")
