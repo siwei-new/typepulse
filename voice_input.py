@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+# 语音输入：右 Command 单键双档（点一下=轻度整理，按住说话=深度整理），带声纹浮窗
+import base64, fcntl, io, json, math, os, queue, re, subprocess, sys, threading, time, wave
+import numpy as np
+import requests
+import sounddevice as sd
+import Quartz
+import objc
+from ApplicationServices import (AXUIElementCreateSystemWide, AXUIElementCopyAttributeValue,
+                                kAXFocusedUIElementAttribute, kAXRoleAttribute, AXIsProcessTrusted,
+                                AXUIElementSetMessagingTimeout)
+from AppKit import (
+    NSApplication, NSApplicationActivationPolicyAccessory, NSPanel, NSView, NSColor,
+    NSBezierPath, NSFont, NSMakeRect, NSWindowStyleMaskBorderless,
+    NSWindowStyleMaskNonactivatingPanel, NSBackingStoreBuffered,
+    NSWindowCollectionBehaviorCanJoinAllSpaces, NSWindowCollectionBehaviorFullScreenAuxiliary,
+    NSWindowCollectionBehaviorStationary, NSStatusWindowLevel, NSScreen, NSTimer, NSObject, NSEvent,
+    NSString, NSFontAttributeName, NSForegroundColorAttributeName)
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".voiceinput")
+CFG_PATH = os.path.join(BASE, "config.json")
+LOG_PATH = os.path.join(BASE, "voiceinput.log")
+SR = 16000
+
+cfg = json.load(open(CFG_PATH))
+HOTKEY = int(cfg.get("hotkey_keycode", 54))
+KEYMAP = {HOTKEY: "cmd"}
+FLAGMAP = {54: Quartz.kCGEventFlagMaskCommand}
+HOLD_DEEP = 0.5
+
+# 界面状态：phase = idle / rec / think / ok / err
+UI = {"phase": "idle", "until": 0.0, "shown": False, "level": 0.0, "msg": ""}
+UIWIN = {}
+BAR_N = 26
+
+
+def log(msg):
+    try:
+        with open(LOG_PATH, "a") as f:
+            f.write(time.strftime("%m-%d %H:%M:%S ") + msg + "\n")
+    except Exception:
+        pass
+
+
+def play(name):
+    if not cfg.get("sound", True):
+        return
+    try:
+        subprocess.Popen(["afplay", "/System/Library/Sounds/%s.aiff" % name],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def notify(msg):
+    try:
+        subprocess.Popen(["osascript", "-e",
+                          'display notification "%s" with title "语音输入"' % msg],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def set_phase(phase, secs=0.0, msg="", tone=None):
+    UI["phase"] = phase
+    UI["msg"] = msg
+    UI["tone"] = tone
+    if secs:
+        UI["until"] = time.time() + secs
+
+
+# ---------------- 声纹浮窗 ----------------
+
+class WaveView(NSView):
+    def initWithFrame_(self, frame):
+        self = objc.super(WaveView, self).initWithFrame_(frame)
+        if self is None:
+            return None
+        self.hist = [0.0] * BAR_N
+        self.label = ""
+        self.tone = "white"
+        return self
+
+    def drawRect_(self, rect):
+        b = self.bounds()
+        w, h = b.size.width, b.size.height
+        p = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+            NSMakeRect(0.5, 0.5, w - 1, h - 1), 18, 18)
+        NSColor.colorWithCalibratedWhite_alpha_(0.06, 0.97).set()
+        p.fill()
+        NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.13).set()
+        p.setLineWidth_(1.0)
+        p.stroke()
+
+        tone = self.tone
+        if tone == "green":
+            col = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.30, 0.86, 0.55, 1.0)
+        elif tone == "warn":
+            col = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.98, 0.72, 0.30, 1.0)
+        elif tone == "red":
+            col = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.98, 0.40, 0.36, 1.0)
+        elif tone == "dim":
+            col = NSColor.colorWithCalibratedWhite_alpha_(0.72, 0.8)
+        else:
+            col = NSColor.colorWithCalibratedWhite_alpha_(0.98, 1.0)
+        col.set()
+
+        n = BAR_N
+        pad, bw, maxh, cy = 18.0, 4.0, 30.0, h - 30.0
+        gap = (w - 2 * pad - n * bw) / (n - 1)
+        for i in range(n):
+            val = self.hist[i] if i < len(self.hist) else 0.0
+            bh = 3.0 + max(0.0, min(1.0, val)) * maxh
+            bar = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                NSMakeRect(pad + i * (bw + gap), cy - bh / 2.0, bw, bh), 2, 2)
+            bar.fill()
+
+        if self.label:
+            attrs = {NSFontAttributeName: NSFont.systemFontOfSize_(12.0),
+                     NSForegroundColorAttributeName: NSColor.colorWithCalibratedWhite_alpha_(0.97, 1.0)}
+            s = NSString.stringWithString_(self.label)
+            size = s.sizeWithAttributes_(attrs)
+            s.drawAtPoint_withAttributes_(((w - size.width) / 2.0, 12.0), attrs)
+
+
+class Panel(NSPanel):
+    def canBecomeKeyWindow(self):
+        return False
+
+    def canBecomeMainWindow(self):
+        return False
+
+
+class Ticker(NSObject):
+    def initWithView_(self, view):
+        self = objc.super(Ticker, self).init()
+        if self is None:
+            return None
+        self.view = view
+        return self
+
+    def tick_(self, timer):
+        try:
+            ph = UI["phase"]
+            v = self.view
+            win = UIWIN["w"]
+            now = time.time()
+            alpha = 0.0
+            if ph == "rec":
+                target = min(1.0, UI.get("level", 0.0) / 2000.0)
+                prev = v.hist[-1]
+                v.hist.pop(0)
+                v.hist.append(target if target > prev * 0.7 else prev * 0.7)
+                if state.get("mode") == "deep":
+                    v.label = "聆听中 · 深度整理 · 松手结束"
+                else:
+                    v.label = "聆听中 · 轻度 · 再按一下结束"
+                v.tone = "white"
+                alpha = 1.0
+            elif ph == "think":
+                v.hist = [0.14 + 0.22 * (0.5 + 0.5 * math.sin(now * 5.2 - i * 0.42))
+                          for i in range(BAR_N)]
+                v.label = "整理中…"
+                v.tone = "dim"
+                alpha = 1.0
+            elif ph == "ok":
+                v.hist = [0.92] * BAR_N
+                v.label = UI.get("msg") or "已插入"
+                v.tone = UI.get("tone") or "green"
+                alpha = 1.0
+                if now >= UI["until"]:
+                    UI["phase"] = "idle"
+            elif ph == "err":
+                v.hist = [0.55] * BAR_N
+                v.label = UI.get("msg") or "没听清，再试一次"
+                v.tone = "red"
+                alpha = 1.0
+                if now >= UI["until"]:
+                    UI["phase"] = "idle"
+
+            if UI.get("place"):
+                place_window(win)
+                UI["place"] = False
+            if alpha > 0 and not UI["shown"]:
+                win.orderFrontRegardless()
+                UI["shown"] = True
+            cur = win.alphaValue()
+            step = 0.22 if alpha > cur else 0.16
+            if alpha > cur:
+                cur = min(alpha, cur + step)
+            elif alpha < cur:
+                cur = max(alpha, cur - step)
+            win.setAlphaValue_(cur)
+            v.setNeedsDisplay_(True)
+        except Exception as e:
+            log("界面错误 " + repr(e))
+
+
+def place_window(win):
+    try:
+        vf = NSScreen.mainScreen().visibleFrame()
+        m = NSEvent.mouseLocation()
+        w = win.frame().size.width
+        h = win.frame().size.height
+        x = m.x - w / 2.0
+        y = m.y - h - 26.0
+        if y < vf.origin.y + 8:
+            y = m.y + 26.0
+        if y + h > vf.origin.y + vf.size.height - 8:
+            y = vf.origin.y + vf.size.height - h - 8
+        if y < vf.origin.y + 8:
+            y = vf.origin.y + 8
+        x = max(vf.origin.x + 8, min(x, vf.origin.x + vf.size.width - w - 8))
+        win.setFrameOrigin_((x, y))
+    except Exception as e:
+        log("定位错误 " + repr(e))
+
+
+def build_ui():
+    app = NSApplication.sharedApplication()
+    app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+    vf = NSScreen.mainScreen().visibleFrame()
+    w, h = 220.0, 80.0
+    x = vf.origin.x + (vf.size.width - w) / 2.0
+    y = vf.origin.y + 30.0
+    win = Panel.alloc().initWithContentRect_styleMask_backing_defer_(
+        NSMakeRect(x, y, w, h),
+        NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel,
+        NSBackingStoreBuffered, False)
+    win.setLevel_(NSStatusWindowLevel)
+    win.setOpaque_(False)
+    win.setBackgroundColor_(NSColor.clearColor())
+    win.setHasShadow_(False)
+    win.setIgnoresMouseEvents_(True)
+    win.setReleasedWhenClosed_(False)
+    win.setAlphaValue_(0.0)
+    win.setCollectionBehavior_(
+        NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary |
+        NSWindowCollectionBehaviorStationary)
+    view = WaveView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
+    win.setContentView_(view)
+    UIWIN["w"] = win
+    ticker = Ticker.alloc().initWithView_(view)
+    NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+        1.0 / 30.0, ticker, "tick:", None, True)
+    UIWIN["ticker"] = ticker
+    return app, win, view
+
+
+# ---------------- 录音 ----------------
+
+class Recorder:
+    def __init__(self):
+        self.buf = []
+        self.stream = None
+        self.active = False
+        self.t0 = 0.0
+        self.guard = None
+
+    def start(self):
+        self.buf = []
+        self.active = True
+        self.t0 = time.time()
+        UI["level"] = 0.0
+
+        def cb(indata, frames, t, status):
+            if self.active:
+                self.buf.append(indata.copy())
+                try:
+                    UI["level"] = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2)))
+                except Exception:
+                    pass
+
+        self.stream = sd.InputStream(samplerate=SR, channels=1, dtype="int16",
+                                     callback=cb, blocksize=1024)
+        self.stream.start()
+        self.guard = threading.Timer(180, self._auto_stop)
+        self.guard.daemon = True
+        self.guard.start()
+
+    def _auto_stop(self):
+        if self.active:
+            stop_record()
+
+    def stop(self):
+        self.active = False
+        if self.guard:
+            self.guard.cancel()
+        try:
+            if self.stream:
+                self.stream.stop()
+                self.stream.close()
+        except Exception:
+            pass
+        self.stream = None
+        if not self.buf:
+            return None
+        return np.concatenate(self.buf, axis=0).reshape(-1)
+
+
+rec = Recorder()
+state = {"recording": False, "clicks": 0, "press_t": 0.0, "busy": False}
+
+
+def wav_bytes(audio):
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(audio.astype(np.int16).tobytes())
+    return bio.getvalue()
+
+
+def asr(wb):
+    r = requests.post(
+        "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        headers={"Authorization": "Bearer " + cfg["aliyun_key"],
+                 "Content-Type": "application/json"},
+        json={"model": "qwen3-asr-flash",
+              "input": {"messages": [{"role": "user", "content": [
+                  {"type": "audio", "audio": "data:audio/wav;base64," + base64.b64encode(wb).decode()}]}]}},
+        timeout=60)
+    if r.status_code != 200:
+        log("识别接口返回 %d: %s" % (r.status_code, r.text[:200]))
+        r.raise_for_status()
+    d = r.json()
+    try:
+        return d["output"]["choices"][0]["message"]["content"][0]["text"].strip()
+    except (KeyError, IndexError, TypeError):
+        log("识别无有效结果: " + json.dumps(d, ensure_ascii=False)[:300])
+        return ""
+
+
+SYS_LIGHT = ("你是转写校对器，不是编辑。只允许做四件事：删除语气词（嗯、啊、那个、就是说、然后呢）、"
+             "删除重复的词句、删除说到一半又改口的那半句、补全标点和修正错别字。"
+             "除此之外，原文每一个词都必须原样保留：不许换同义词、不许合并或拆分句子、"
+             "不许调整语序、不许改句式、不许增加任何内容。直接输出校对后的文本。")
+
+SYS_DEEP = ("下面是某人的一段口头表达，可能啰嗦、反复改口、逻辑跳跃。请把它重写成清晰、有条理的书面表达："
+            "合并重复的说法，删掉自我修正和无意义的口头语，按逻辑顺序重新组织，必要时分点。"
+            "只能使用原文已有的信息，不得添加任何事实、数据或观点，不得解释或点评。直接输出正文。")
+
+
+def polish(text, mode="light"):
+    r = requests.post("https://api.deepseek.com/v1/chat/completions",
+                      headers={"Authorization": "Bearer " + cfg["deepseek_key"],
+                               "Content-Type": "application/json"},
+                      json={"model": cfg.get("deepseek_model", "deepseek-flash"),
+                            "messages": [{"role": "system", "content": SYS_DEEP if mode == "deep" else SYS_LIGHT},
+                                         {"role": "user", "content": text}],
+                            "temperature": 0.2, "max_tokens": 4000},
+                      timeout=60)
+    r.raise_for_status()
+    d = r.json()
+    ch = d["choices"][0]
+    out = (ch.get("message", {}).get("content") or "").strip()
+    if not out:
+        log("整理返回空 finish=%s usage=%s，回退原文" % (ch.get("finish_reason"), d.get("usage")))
+        return text
+    return out
+
+
+TEXT_ROLES = ("AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField")
+
+
+def focused_el():
+    try:
+        sysw = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sysw, 1.0)
+        err, el = AXUIElementCopyAttributeValue(sysw, kAXFocusedUIElementAttribute, None)
+        if err or el is None:
+            return None
+        return el
+    except Exception:
+        return None
+
+
+def ax_text(el):
+    if el is None:
+        return None
+    try:
+        e, v = AXUIElementCopyAttributeValue(el, "AXValue", None)
+        if e == 0 and v is not None:
+            return str(v)
+    except Exception:
+        pass
+    return None
+
+
+def front_is_desktop():
+    """前台是不是访达/桌面——只有这种才算"真的没地方接字" """
+    try:
+        from AppKit import NSWorkspace
+        a = NSWorkspace.sharedWorkspace().frontmostApplication()
+        bid = a.bundleIdentifier() or ""
+        name = a.localizedName() or ""
+        return bid == "com.apple.finder" or name in ("访达", "Finder")
+    except Exception:
+        return False
+
+
+def focus_info():
+    """返回 (True/False/None, 角色名或错误信息)"""
+    try:
+        sysw = AXUIElementCreateSystemWide()
+        err, el = AXUIElementCopyAttributeValue(sysw, kAXFocusedUIElementAttribute, None)
+        if err or el is None:
+            return None, "AXerr%s" % err
+        err2, role = AXUIElementCopyAttributeValue(el, kAXRoleAttribute, None)
+        if err2 or not role:
+            return None, "roleErr%s" % err2
+        r = str(role)
+        return (r in TEXT_ROLES), r
+    except Exception as ex:
+        return None, repr(ex)[:60]
+
+
+def text_focus_state():
+    return focus_info()[0]
+
+
+def paste(text):
+    st, role = focus_info()
+    log("粘贴前焦点=%r role=%s 前台桌面=%s" % (st, role, front_is_desktop()))
+    if front_is_desktop():
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"))
+        log("前台是桌面，没有输入框，文字留在剪贴板")
+        return "clip"
+
+    old = subprocess.run(["pbpaste"], capture_output=True).stdout
+    before = ax_text(focused_el()) if st is True else None
+    subprocess.run(["pbcopy"], input=text.encode("utf-8"))
+    time.sleep(0.06)
+    subprocess.run(["osascript", "-e",
+                    'tell application "System Events" to keystroke "v" using command down'],
+                   capture_output=True)
+    time.sleep(0.35)
+
+    if st is True:
+        after = ax_text(focused_el())
+        if after is None:
+            log("焦点可读但取不到文本值，剪贴板保留兜底")
+            return "unknown"
+        inserted = text[:12] in after or after != before
+        if not inserted:
+            log("粘贴后校验未通过，文字留在剪贴板")
+            return "clip"
+    else:
+        log("焦点读不到（该应用不开放），剪贴板保留兜底")
+        return "unknown"
+
+    subprocess.run(["pbcopy"], input=old)
+    return "ok"
+
+
+def process(audio, mode="light"):
+    try:
+        if audio is None or len(audio) < SR * 0.4:
+            play("Basso")
+            set_phase("err", 1.3, "太短了，没说就松开了")
+            log("录音太短，丢弃")
+            return
+        peak = int(np.abs(audio).max())
+        if peak < 100:
+            notify("没听到声音，检查一下麦克风")
+            play("Basso")
+            set_phase("err", 1.6, "没听到声音，检查麦克风")
+            log("录音几乎无声 peak=%d" % peak)
+            return
+        if peak < 3000:
+            gain = min(12.0, 9000.0 / peak)
+            audio = np.clip(audio.astype(np.float32) * gain, -32768, 32767).astype(np.int16)
+            log("增益 %.1fx (peak=%d)" % (gain, peak))
+        play("Pop")
+        set_phase("think")
+        t0 = time.time()
+        raw = asr(wav_bytes(audio))
+        t1 = time.time()
+        log("识别 %.2fs: %s" % (t1 - t0, raw[:100]))
+        if not raw:
+            notify("没听清，再说一次")
+            play("Basso")
+            set_phase("err", 1.6, "没听清，再说一次")
+            return
+        core = re.sub(r"[\s，。、？！,.?!…~～\-—：;；\"'“”‘’]", "", raw)
+        core = re.sub(r"^(嗯|啊|呃|哦|唔|诶|额)+", "", core)
+        if len(core) < 2:
+            log("识别结果无实质内容: %r" % raw)
+            play("Basso")
+            set_phase("err", 1.6, "只听到语气词，再说一次")
+            return
+        use_mode = mode
+        if mode == "deep" and len(core) < 12:
+            use_mode = "light"
+            log("文本仅 %d 字，深度降级为轻度" % len(core))
+        out = polish(raw, use_mode) or raw
+        t2 = time.time()
+        log("整理[%s] %.2fs: %s" % (use_mode, t2 - t1, out[:100]))
+        res = paste(out)
+        play("Glass")
+        if res == "clip":
+            set_phase("ok", 4.5, "已复制 · 点输入框后 Cmd+V", tone="warn")
+        elif res == "unknown":
+            set_phase("ok", 1.2, "已插入 %d 字" % len(out))
+        else:
+            set_phase("ok", 1.0, "已插入 %d 字" % len(out))
+        log("完成 总计%.2fs" % (t2 - t0))
+    except Exception as e:
+        log("错误 " + repr(e))
+        notify("出错了，稍后再试")
+        play("Basso")
+        set_phase("err", 1.8, "出错了，稍后再试")
+    finally:
+        state["busy"] = False
+
+
+def start_record():
+    rec.start()
+    state["recording"] = True
+    state["clicks"] = 0
+    UI["shown"] = False
+    UI["place"] = True
+    set_phase("rec")
+    play("Tink")
+    log("开始录音[%s]" % state.get("mode", "light"))
+
+
+def stop_record():
+    audio = rec.stop()
+    state["recording"] = False
+    state["busy"] = True
+    log("停止录音 时长%.1fs" % (time.time() - rec.t0))
+    set_phase("think")
+    threading.Thread(target=process, args=(audio, state.get("mode", "light")), daemon=True).start()
+
+
+def upgrade_to_deep():
+    try:
+        if state["recording"] and state.get("can_upgrade") and not state["busy"]:
+            state["mode"] = "deep"
+            state["deep_hold"] = True
+            log("按住超过 %.1fs，本次升级为深度整理" % HOLD_DEEP)
+    except Exception as e:
+        log("升级错误 " + repr(e))
+
+
+def on_press(ts):
+    if state["busy"]:
+        return
+    state["press_t"] = ts
+    if state["recording"]:
+        return
+    state["mode"] = "light"
+    state["can_upgrade"] = True
+    state["deep_hold"] = False
+    start_record()
+    t = threading.Timer(HOLD_DEEP, upgrade_to_deep)
+    t.daemon = True
+    t.start()
+    state["up_timer"] = t
+
+
+def on_release(ts):
+    state["can_upgrade"] = False
+    t = state.get("up_timer")
+    if t:
+        t.cancel()
+    if state["busy"] or not state["recording"]:
+        return
+    held = ts - state["press_t"]
+    if state["deep_hold"]:
+        state["deep_hold"] = False
+        stop_record()
+        return
+    if held >= 0.8:
+        stop_record()
+    else:
+        state["clicks"] += 1
+        if state["clicks"] >= 2:
+            stop_record()
+
+
+events = queue.Queue()
+
+
+def worker():
+    while True:
+        action, ts, mode = events.get()
+        try:
+            if action == "press":
+                on_press(ts)
+            else:
+                on_release(ts)
+        except Exception as e:
+            log("处理错误 " + repr(e))
+
+
+tap_holder = {}
+
+
+def cb(proxy, type_, event, refcon):
+    try:
+        if type_ == Quartz.kCGEventTapDisabledByTimeout:
+            Quartz.CGEventTapEnable(tap_holder["tap"], True)
+            return event
+        if type_ == Quartz.kCGEventFlagsChanged:
+            kc = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
+            if kc in KEYMAP:
+                flags = Quartz.CGEventGetFlags(event)
+                down = bool(flags & FLAGMAP[kc])
+                events.put(("press" if down else "release", time.time(), KEYMAP[kc]))
+    except Exception as e:
+        log("回调错误 " + repr(e))
+    return event
+
+
+def tap_loop():
+    mask = Quartz.CGEventMaskBit(Quartz.kCGEventFlagsChanged)
+    tap = Quartz.CGEventTapCreate(Quartz.kCGSessionEventTap, Quartz.kCGHeadInsertEventTap,
+                                  0, mask, cb, None)
+    if not tap:
+        log("无法创建按键监听，请检查输入监控权限")
+        print("TAP 创建失败")
+        os._exit(1)
+    tap_holder["tap"] = tap
+    src = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
+    Quartz.CFRunLoopAddSource(Quartz.CFRunLoopGetCurrent(), src, Quartz.kCFRunLoopCommonModes)
+    Quartz.CGEventTapEnable(tap, True)
+    Quartz.CFRunLoopRun()
+
+
+def main():
+    lockf = open(os.path.join(BASE, "run.lock"), "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        print("已有实例在运行")
+        return
+    build_ui()
+    threading.Thread(target=tap_loop, daemon=True).start()
+    threading.Thread(target=worker, daemon=True).start()
+    log("服务启动：右Command 点一下=轻度，按住=深度，声纹浮窗已就绪")
+    log("辅助功能授权=%s 当前焦点=%r" % (AXIsProcessTrusted(), focus_info()))
+    NSApplication.sharedApplication().run()
+
+
+if __name__ == "__main__":
+    main()
