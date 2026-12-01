@@ -376,9 +376,12 @@ SYS_LIGHT = ("你是转写校对器，不是编辑。只允许做四件事：删
              "除此之外，原文每一个词都必须原样保留：不许换同义词、不许合并或拆分句子、"
              "不许调整语序、不许改句式、不许增加任何内容。直接输出校对后的文本。")
 
-SYS_DEEP = ("下面是某人的一段口头表达，可能啰嗦、反复改口、逻辑跳跃。请把它重写成清晰、有条理的书面表达："
-            "合并重复的说法，删掉自我修正和无意义的口头语，按逻辑顺序重新组织，必要时分点。"
-            "只能使用原文已有的信息，不得添加任何事实、数据或观点，不得解释或点评。直接输出正文。")
+SYS_DEEP = ("把下面这段口头表达改写成清楚、能直接用的书面文字。"
+            "先找出说话人真正要表达的意思，再按主题、要点、决定和待办重新组织，"
+            "合并重复的说法，删掉口头填充词、自我修正和语病。"
+            "保留原文里的人名、数字、时间和承诺，不添加任何原文没有的事实、数据或观点，"
+            "不解释、不点评、不写标题。"
+            "一件事写成一段，多件独立的事可以分行列出。直接输出正文。")
 
 
 def polish(text, mode="light"):
@@ -1199,14 +1202,73 @@ def show_perm_window():
         log("打开权限窗口失败 " + repr(e))
 
 
+_EDIT_MENU_DONE = False
+_DLG_FIELDS = {}
+_PASTER = None
+
+
+def ensure_edit_menu():
+    """LSUIElement 应用没有菜单栏，不建「编辑」菜单的话 ⌘C / ⌘V 收不到。"""
+    global _EDIT_MENU_DONE
+    if _EDIT_MENU_DONE:
+        return
+    try:
+        from AppKit import NSMenu, NSMenuItem, NSApplication
+        app = NSApplication.sharedApplication()
+        main_menu = app.mainMenu()
+        if main_menu is None:
+            main_menu = NSMenu.alloc().init()
+            app.setMainMenu_(main_menu)
+        app_item = NSMenuItem.alloc().init()
+        main_menu.addItem_(app_item)
+        app_menu = NSMenu.alloc().init()
+        app_item.setSubmenu_(app_menu)
+        app_menu.addItemWithTitle_action_keyEquivalent_("退出 TypePulse", "terminate:", "q")
+        edit_item = NSMenuItem.alloc().init()
+        main_menu.addItem_(edit_item)
+        edit_menu = NSMenu.alloc().initWithTitle_("编辑")
+        edit_item.setSubmenu_(edit_menu)
+        for title, sel, key in [("撤销", "undo:", "z"), ("重做", "redo:", "Z"), (None, None, None),
+                                ("剪切", "cut:", "x"), ("拷贝", "copy:", "c"),
+                                ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")]:
+            if title is None:
+                edit_menu.addItem_(NSMenuItem.separatorItem())
+                continue
+            edit_menu.addItemWithTitle_action_keyEquivalent_(title, sel, key)
+        _EDIT_MENU_DONE = True
+    except Exception as e:
+        log("建编辑菜单失败 " + repr(e))
+
+
+def _key_paster():
+    """输入框右边的「粘贴」按钮：直接读剪贴板，不依赖 ⌘V。"""
+    global _PASTER
+    if _PASTER is None:
+        from AppKit import NSObject, NSPasteboard, NSPasteboardTypeString
+
+        class _KeyPaster(NSObject):
+            def pasteKey_(self, sender):
+                try:
+                    txt = NSPasteboard.generalPasteboard().stringForType_(NSPasteboardTypeString) or ""
+                    fld = _DLG_FIELDS.get(int(sender.tag()))
+                    if fld is not None and txt.strip():
+                        fld.setStringValue_(txt.strip())
+                        log("设置窗口：已从剪贴板填入第 %s 个 Key" % int(sender.tag()))
+                except Exception as e:
+                    log("设置窗口粘贴失败 " + repr(e))
+
+        _PASTER = _KeyPaster.alloc().init()
+    return _PASTER
+
+
 def setup_config_dialog(first_time=None):
-    """设置面板：两个 Key + 整理模型 + 提示音，全部可视化。"""
+    """设置面板：两个 Key + 整理模型 + 提示音。"""
     if first_time is None:
         first_time = not (cfg.get("aliyun_key") and cfg.get("deepseek_key"))
     try:
         from AppKit import (NSAlert, NSTextField, NSView, NSMakeRect, NSApplication,
-                            NSPopUpButton, NSButton, NSTextField as TF, NSFont,
-                            NSButtonTypeSwitch)
+                            NSPopUpButton, NSButton, NSFont, NSButtonTypeSwitch)
+        ensure_edit_menu()
         app = NSApplication.sharedApplication()
         app.activateIgnoringOtherApps_(True)
 
@@ -1215,70 +1277,81 @@ def setup_config_dialog(first_time=None):
         ok_mic = mic_ok()
         perm_line = ("权限状态\n"
                      + ("辅助功能：已授权 ✓\n" if ok_perm
-                        else "辅助功能：未授权 ⚠️  不开就插不进任何输入框\n")
+                        else "辅助功能：未授权，不开就插不进任何输入框\n")
                      + ("麦克风：已授权 ✓" if ok_mic
-                        else "麦克风：未授权 ⚠️  不开就录不到声音")
+                        else "麦克风：未授权，不开就录不到声音")
                      + "\n（菜单栏图标 →「权限设置…」可逐项点开）")
-        alert.setMessageText_("TypePulse 首次设置" if first_time else "TypePulse 设置")
+        alert.setMessageText_("TypePulse 设置")
         if first_time:
             alert.setInformativeText_(
-                "填入两个 API Key 就能用了，只保存在这台电脑上。\n\n"
-                "① 阿里云百炼（语音识别）\n"
-                "    bailian.console.aliyun.com → 右上角 API-KEY\n"
-                "② DeepSeek（文字整理）\n"
-                "    platform.deepseek.com/api_keys\n\n" + perm_line)
+                "两个 Key 分别对应两家服务，粘贴进去就能用，只存在这台电脑上。\n"
+                "粘贴不进去就点输入框右边的「粘贴」按钮。\n\n" + perm_line)
         else:
-            alert.setInformativeText_("改完保存立即生效，不用重启。\n\n" + perm_line)
+            alert.setInformativeText_(
+                "换 Key 直接覆盖旧的那串，保存后立即生效，不用重启。\n"
+                "粘贴不进去就点输入框右边的「粘贴」按钮。\n\n" + perm_line)
         alert.addButtonWithTitle_("保存并开始" if first_time else "保存")
         if not ok_perm:
             alert.addButtonWithTitle_("打开权限设置")
         alert.addButtonWithTitle_("稍后再说" if first_time else "取消")
 
-        box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 440, 152))
+        box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 470, 220))
 
-        f1 = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 122, 440, 26))
-        f1.setPlaceholderString_("粘贴阿里云百炼 API Key")
-        f1.setStringValue_(cfg.get("aliyun_key", ""))
-        box.addSubview_(f1)
+        def _field(y, value, tag):
+            f = NSTextField.alloc().initWithFrame_(NSMakeRect(0, y, 372, 30))
+            f.setPlaceholderString_("在这里粘贴 Key，或点右边的「粘贴」")
+            f.setStringValue_(value)
+            f.setFont_(NSFont.monospacedSystemFontOfSize_weight_(11, 0))
+            box.addSubview_(f)
+            b = NSButton.alloc().initWithFrame_(NSMakeRect(380, y, 88, 30))
+            b.setTitle_("粘贴")
+            b.setBezelStyle_(1)
+            b.setTarget_(_key_paster())
+            b.setAction_("pasteKey:")
+            b.setTag_(tag)
+            b.setFont_(NSFont.systemFontOfSize_(12))
+            box.addSubview_(b)
+            _DLG_FIELDS[tag] = f
+            return f
 
-        f2 = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 90, 440, 26))
-        f2.setPlaceholderString_("粘贴 DeepSeek API Key")
-        f2.setStringValue_(cfg.get("deepseek_key", ""))
-        box.addSubview_(f2)
+        def _label(y, text, bold=False):
+            t = NSTextField.alloc().initWithFrame_(NSMakeRect(0, y, 470, 18))
+            t.setStringValue_(text)
+            t.setBezeled_(False)
+            t.setDrawsBackground_(False)
+            t.setEditable_(False)
+            t.setSelectable_(False)
+            t.setFont_(NSFont.boldSystemFontOfSize_(12) if bold else NSFont.systemFontOfSize_(11))
+            box.addSubview_(t)
+            return t
 
-        lab = TF.alloc().initWithFrame_(NSMakeRect(0, 60, 78, 20))
-        lab.setStringValue_("整理模型")
-        lab.setBezeled_(False)
-        lab.setDrawsBackground_(False)
-        lab.setEditable_(False)
-        lab.setSelectable_(False)
-        lab.setFont_(NSFont.systemFontOfSize_(12))
-        box.addSubview_(lab)
+        _label(196, "① 阿里云百炼　语音识别，用来把你说的转成文字", True)
+        f1 = _field(164, cfg.get("aliyun_key", ""), 1)
+        _label(132, "② DeepSeek　文字整理，用来把口语改成书面语", True)
+        f2 = _field(100, cfg.get("deepseek_key", ""), 2)
 
-        pop = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(80, 55, 260, 28), False)
+        lab = _label(70, "整理模型")
+        pop = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(80, 64, 280, 26), False)
         pop.addItemsWithTitles_(["deepseek-chat（快，推荐）", "deepseek-reasoner（更慢更细）"])
         cur = cfg.get("deepseek_model", "deepseek-chat")
         pop.selectItemWithTitle_("deepseek-reasoner（更慢更细）" if cur == "deepseek-reasoner"
                                  else "deepseek-chat（快，推荐）")
         box.addSubview_(pop)
 
-        chk = NSButton.alloc().initWithFrame_(NSMakeRect(0, 30, 440, 20))
+        chk = NSButton.alloc().initWithFrame_(NSMakeRect(0, 36, 470, 20))
         chk.setButtonType_(NSButtonTypeSwitch)
         chk.setTitle_("开始和结束时播放提示音")
         chk.setState_(1 if cfg.get("sound", True) else 0)
         chk.setFont_(NSFont.systemFontOfSize_(12))
         box.addSubview_(chk)
 
-        tip = TF.alloc().initWithFrame_(NSMakeRect(0, 6, 440, 18))
-        tip.setStringValue_("快捷键：右 Command 点一下 = 轻度，按住说话 = 深度")
-        tip.setBezeled_(False)
-        tip.setDrawsBackground_(False)
-        tip.setEditable_(False)
-        tip.setSelectable_(False)
-        tip.setFont_(NSFont.systemFontOfSize_(11))
-        box.addSubview_(tip)
+        tip = _label(10, "快捷键：右 Command 点一下 = 轻度，按住说话 = 深度")
 
         alert.setAccessoryView_(box)
+        try:
+            alert.window().makeFirstResponder_(f1)
+        except Exception:
+            pass
 
         resp = alert.runModal()
         save_mask = 1000 if ok_perm else 1001
@@ -1289,7 +1362,8 @@ def setup_config_dialog(first_time=None):
             cfg["deepseek_model"] = "deepseek-reasoner" if "reasoner" in sel else "deepseek-chat"
             cfg["sound"] = bool(chk.state())
             save_cfg()
-            log("设置已保存 model=%s sound=%s" % (cfg["deepseek_model"], cfg["sound"]))
+            log("设置已保存 model=%s sound=%s aliyun_len=%d ds_len=%d"
+                % (cfg["deepseek_model"], cfg["sound"], len(cfg["aliyun_key"]), len(cfg["deepseek_key"])))
             if cfg.get("sound", True):
                 play("Glass")
             if not ok_perm:
@@ -1300,7 +1374,6 @@ def setup_config_dialog(first_time=None):
         log("配置面板失败 " + repr(e))
     return False
 
-
 def main():
     lockf = open(os.path.join(BASE, "run.lock"), "w")
     try:
@@ -1310,11 +1383,14 @@ def main():
         return
     build_ui()
     build_status_item()
+    ensure_edit_menu()
     if not cfg.get("aliyun_key") or not cfg.get("deepseek_key"):
         setup_config_dialog(True)
     install_monitor()
     if not mic_ok() and not mic_asked():
         threading.Timer(1.2, request_mic).start()
+    if os.environ.get("TP_SHOW_SETTINGS"):
+        threading.Timer(1.4, lambda: AppHelper.callAfter(setup_config_dialog, False)).start()
     if os.environ.get("TP_SHOW_PERM"):
         threading.Timer(1.6, lambda: AppHelper.callAfter(show_perm_window)).start()
     threading.Thread(target=perm_watch, daemon=True).start()
