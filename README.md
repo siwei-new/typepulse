@@ -160,7 +160,7 @@ App 会自己弹出权限窗口，三项从上到下逐个点 **去开启…**�
 }
 ```
 
-右 Option = 61、右 Shift = 60、右 Ctrl = 62，改完顺手改 `hotkey_name`（只影响日志）。`sound: false` 关提示音。
+其他可选：右 Shift = 60、右 Ctrl = 62。改完顺手改 `hotkey_name`（只影响日志）。`sound: false` 关提示音。
 
 改完生效：
 
